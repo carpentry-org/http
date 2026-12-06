@@ -456,6 +456,13 @@
             (fmt "%s=%s" (Cookie.name c) (Cookie.value c)))))
     (Result.Error e) e))
 
+(defn parse-error [s] (match (Request.parse s) (Result.Error e) e _ @"ok"))
+
+(defn parse-header [s name]
+  (match (Request.parse s)
+    (Result.Success r) (Maybe.from (Request.header &r name) @"<none>")
+    (Result.Error e) e))
+
 ; ---- request-target test helpers ----
 (defn request-line [s]
   (match (URI.parse s)
@@ -503,6 +510,137 @@
   (assert-true test
     (match (Request.parse "garbage") (Result.Error _) true _ false)
     "garbage returns error")
+
+  (assert-equal test
+    "Malformed request: found header 'Transfer-Encoding : chunked'"
+    &(parse-error
+      "POST / HTTP/1.1\r\nTransfer-Encoding : chunked\r\nContent-Length: 3\r\n\r\nabc")
+    "a space between a field name and the colon is rejected")
+
+  (assert-equal test
+    "Malformed request: found header 'Host\t: x'"
+    &(parse-error "GET / HTTP/1.1\r\nHost\t: x\r\n\r\n")
+    "a tab between a field name and the colon is rejected")
+
+  (assert-equal test
+    "Malformed request: found header ' X-B: 2'"
+    &(parse-error "GET / HTTP/1.1\r\nX-A: 1\r\n X-B: 2\r\n\r\n")
+    "an obs-fold line holding a colon is rejected")
+
+  (assert-equal test
+    "Malformed request: found header '\tX-B: 2'"
+    &(parse-error "GET / HTTP/1.1\r\nX-A: 1\r\n\tX-B: 2\r\n\r\n")
+    "a tab-folded line holding a colon is rejected")
+
+  (assert-equal test
+    "Malformed request: found header ' Host: x'"
+    &(parse-error "GET / HTTP/1.1\r\n Host: x\r\n\r\n")
+    "whitespace before the first field line is rejected")
+
+  (assert-equal test
+    "Malformed request: found header 'Transfer Encoding: chunked'"
+    &(parse-error "POST / HTTP/1.1\r\nTransfer Encoding: chunked\r\n\r\n")
+    "a space inside a field name is rejected")
+
+  (assert-equal test
+    "Malformed request: found header ': x'"
+    &(parse-error "GET / HTTP/1.1\r\n: x\r\n\r\n")
+    "an empty field name is rejected")
+
+  (assert-equal test
+    "Malformed request: found header 'X@Y: z'"
+    &(parse-error "GET / HTTP/1.1\r\nX@Y: z\r\n\r\n")
+    "a delimiter inside a field name is rejected")
+
+  (assert-equal test
+    &(fmt "Malformed request: found header 'X%s: y'" &(continuation 1))
+    &(parse-error &(fmt "GET / HTTP/1.1\r\nX%s: y\r\n\r\n" &(continuation 1)))
+    "a byte above 0x7F in a field name is rejected")
+
+  (assert-equal test
+    "Malformed request: found header 'X: a\rb'"
+    &(parse-error "GET / HTTP/1.1\r\nX: a\rb\r\n\r\n")
+    "a bare CR inside a field value is rejected")
+
+  (assert-equal test
+    "Malformed request: found header 'X: a\r'"
+    &(parse-error "GET / HTTP/1.1\r\nX: a\r\r\n\r\n")
+    "a bare CR before the line ending is rejected")
+
+  (assert-equal test
+    "Malformed request: found header 'X: a\nTransfer-Encoding: chunked'"
+    &(parse-error "POST / HTTP/1.1\r\nX: a\nTransfer-Encoding: chunked\r\n\r\n")
+    "a bare LF inside a field value is rejected")
+
+  (assert-equal test
+    "Malformed request: found header '\nY: 2'"
+    &(parse-error "GET / HTTP/1.1\r\nX: 1\r\n\nY: 2\r\n\r\n")
+    "a bare LF before a field name is rejected")
+
+  (assert-equal test
+    "Malformed request: conflicting Content-Length values"
+    &(parse-error
+      "POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!")
+    "two Content-Length fields with different values are rejected")
+
+  (assert-equal test
+    "Malformed request: conflicting Content-Length values"
+    &(parse-error
+      "POST / HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 6\r\n\r\nhello!")
+    "Content-Length fields differing in name case are compared")
+
+  (assert-equal test
+    "Malformed request: conflicting Content-Length values"
+    &(parse-error "POST / HTTP/1.1\r\nContent-Length: 5, 6\r\n\r\nhello!")
+    "a Content-Length list with different values is rejected")
+
+  (assert-equal test
+    "Malformed request: no empty line after the headers"
+    &(parse-error "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5")
+    "a head cut off inside a field line is rejected")
+
+  (assert-equal test
+    "Malformed request: no empty line after the headers"
+    &(parse-error "GET / HTTP/1.1\r\nHost: x\r\n")
+    "a head without the empty line is rejected")
+
+  (assert-equal test
+    "Malformed request: no empty line after the headers"
+    &(parse-error "GET / HTTP/1.1\r\n")
+    "a request line alone is rejected")
+
+  (assert-equal test
+    "v"
+    &(parse-header
+      "GET / HTTP/1.1\r\n!#$%&'*+-.^_`|~09: v\r\n\r\n"
+      "!#$%&'*+-.^_`|~09")
+    "a field name may use every tchar")
+
+  (assert-equal test
+    ""
+    &(parse-header "GET / HTTP/1.1\r\nX-Empty:\r\n\r\n" "X-Empty")
+    "a field value may be empty")
+
+  (assert-equal test
+    "a b\tc"
+    &(parse-header "GET / HTTP/1.1\r\nX: \t a b\tc \t\r\n\r\n" "X")
+    "a field value keeps inner whitespace and loses its OWS")
+
+  (assert-equal test
+    "hi"
+    &(parse-body
+      "POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi")
+    "repeated identical Content-Length fields are accepted")
+
+  (assert-equal test
+    "hi"
+    &(parse-body "POST / HTTP/1.1\r\nContent-Length: 2, 2\r\n\r\nhi")
+    "a Content-Length list of identical values is accepted")
+
+  (assert-equal test
+    "ok"
+    &(parse-error "GET / HTTP/1.1\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n")
+    "repeated fields other than Content-Length may differ")
 
   (assert-equal test
     200

@@ -90,6 +90,19 @@ Returns -1 if not found.")
       (String.from-bytes &out))
     @v))
 
+(hidden tchar?)
+(private tchar?)
+; whether `c` is an RFC 7230 tchar, i.e. may appear in a bare token.
+(defn tchar? [c]
+  (or (Char.alphanum? c) (> (String.index-of "!#$%&'*+-.^_`|~" c) -1)))
+
+(hidden scan-token)
+(private scan-token)
+(defn scan-token [s i len]
+  (let-do [j i]
+    (while (and (< j len) (tchar? (String.char-at s j))) (set! j (Int.inc j)))
+    j))
+
 (doc HttpDate "reads and writes HTTP-date values (RFC 9110 §5.6.7), the
 timestamp form used by `Date`, `Expires`, `Last-Modified`, `If-Modified-Since`
 and the `Expires` attribute of a `Set-Cookie` header.")
@@ -473,10 +486,34 @@ a server-wide `OPTIONS`.")
   (defn patch [uri cookies headers body]
     (request @"PATCH" uri cookies headers body))
 
+  (private field-line?)
+  (hidden field-line?)
+  ; whether `line` has a token before `colon` and no CR or LF
+  (defn field-line? [line colon]
+    (and (> colon 0)
+         (and (= (scan-token line 0 colon) colon)
+              (= (String.index-of-any-from line &[\return \newline] -1) -1))))
+
+  (private conflicting-lengths?)
+  (hidden conflicting-lengths?)
+  (defn conflicting-lengths? [hdrs]
+    (let [ls (Array.copy-map &String.trim
+                             &(String.split-by
+                               &(String.join ","
+                                             &(header-values hdrs
+                                                             "content-length"))
+                               &[\,]))
+          l0 (Array.unsafe-first &ls)]
+      (Array.any? &(fn [l] (/= l l0)) &ls)))
+
   (doc parse "parses a HTTP request from a string `txt`.
 
 Returns an `(Error String)` holding the error message if it fails, otherwise
-it will return a `(Success Request)`.")
+it will return a `(Success Request)`.
+
+A head a server must reject is an error: a field name that is not a token, a
+CR or LF outside a line ending, `Content-Length` fields that disagree, or no
+empty line after the headers.")
   (defn parse [txt]
     (let [len (String.length txt)
           first-eol (String.find-crlf txt 0 len)]
@@ -513,17 +550,17 @@ it will return a `(Success Request)`.")
                                  headers (the (Map String (Array String)) {})
                                  cookies (the (Array Cookie) [])
                                  body @""
-                                 failed @""]
+                                 failed @""
+                                 ended false]
                           (while (< pos len)
                             (let [eol (String.find-crlf txt pos len)]
                               (cond
                                 (= eol -1)
-                                (do
-                                  (set! body (String.byte-slice txt pos len))
-                                  (break))
+                                (break)
                                 (= eol pos)
                                 ; Empty line = end of headers, rest is body
                                 (do
+                                  (set! ended true)
                                   (let [body-start (+ pos 2)]
                                     (when (< body-start len)
                                       (set! body
@@ -533,7 +570,7 @@ it will return a `(Success Request)`.")
                                   (break))
                                 (let [line &(String.byte-slice txt pos eol)
                                       colon (String.index-of line \:)]
-                                  (if (= colon -1)
+                                  (if (not (field-line? line colon))
                                     (do (set! failed @line) (break))
                                     (let-do [k &(String.byte-slice line 0 colon)
                                              lk &(String.ascii-to-lower k)
@@ -556,10 +593,17 @@ it will return a `(Success Request)`.")
                                                                                           @v))
                                                                        [])))
                                       (set! pos (+ eol 2))))))))
-                          (if (/= &failed "")
-                            (Result.Error
-                              (fmt "Malformed request: found header '%s'"
-                                   &failed))
+                          (cond
+                            (/= &failed "")
+                              (Result.Error
+                                (fmt "Malformed request: found header '%s'"
+                                     &failed))
+                            (not ended)
+                              (Result.Error
+                                @"Malformed request: no empty line after the headers")
+                            (conflicting-lengths? &headers)
+                              (Result.Error
+                                @"Malformed request: conflicting Content-Length values")
                             (Result.Success
                               (init @verb @version uri cookies headers body))))))))))))))
 
@@ -1599,12 +1643,6 @@ helpers.
   (Result.Error e) (IO.errorln &e))
 ```")
 (defmodule Auth
-  (hidden tchar?)
-  (private tchar?)
-  ; whether `c` is an RFC 7230 tchar, i.e. may appear in a bare token.
-  (defn tchar? [c]
-    (or (Char.alphanum? c) (> (String.index-of "!#$%&'*+-.^_`|~" c) -1)))
-
   (hidden token68-char?)
   (private token68-char?)
   ; whether `c` may appear in an RFC 7235 token68, which allows `/`.
@@ -1619,13 +1657,6 @@ helpers.
   (defn skip-ows [s i len]
     (let-do [j i]
       (while (and (< j len) (space? (String.char-at s j))) (set! j (Int.inc j)))
-      j))
-
-  (hidden scan-token)
-  (private scan-token)
-  (defn scan-token [s i len]
-    (let-do [j i]
-      (while (and (< j len) (tchar? (String.char-at s j))) (set! j (Int.inc j)))
       j))
 
   (hidden scan-token68)
