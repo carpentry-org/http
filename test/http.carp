@@ -463,6 +463,34 @@
     (Result.Success r) (Maybe.from (Request.header &r name) @"<none>")
     (Result.Error e) e))
 
+(defn exact-values [s name]
+  (match (Request.parse s)
+    (Result.Success r)
+      (String.join "," &(Map.get-with-default (Request.headers &r) name &[]))
+    (Result.Error e) e))
+
+(defn cookie-names [s]
+  (match (Request.parse s)
+    (Result.Success r)
+      (String.join ","
+                   &(Array.copy-map &(fn [c] @(Cookie.name c))
+                                    (Request.cookies &r)))
+    (Result.Error e) e))
+
+(defn header-names [names]
+  (match (Request.parse
+      &(String.concat
+        &[@"GET / HTTP/1.1\r\n" (String.join ": v\r\n" names) @": v\r\n\r\n"]))
+    (Result.Success r) (Map.keys (Request.headers &r))
+    (Result.Error _) []))
+
+(defn names-field-by-field [names]
+  (let-do [m (the (Map String (Array String)) {})]
+    (for [i 0 (Array.length names)]
+      (let [add (fn [vs] (Array.push-back vs @"v"))]
+        (set! m (Map.update-with-default m (Array.unsafe-nth names i) &add []))))
+    (Map.keys &m)))
+
 ; ---- request-target test helpers ----
 (defn request-line [s]
   (match (URI.parse s)
@@ -641,6 +669,45 @@
     "ok"
     &(parse-error "GET / HTTP/1.1\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n")
     "repeated fields other than Content-Length may differ")
+
+  (assert-equal test
+    "1,2,3"
+    &(exact-values
+      "GET / HTTP/1.1\r\nX-A: 1\r\nX-B: b\r\nX-A: 2\r\nX-A: 3\r\n\r\n"
+      "X-A")
+    "repeated fields keep their values in order")
+
+  (assert-equal test
+    "1,3|2"
+    &(let [s "GET / HTTP/1.1\r\nX-A: 1\r\nx-a: 2\r\nX-A: 3\r\n\r\n"]
+      (String.concat &[(exact-values s "X-A") @"|" (exact-values s "x-a")]))
+    "field names differing in case stay separate keys")
+
+  (assert-equal test
+    "a,b,c,d"
+    &(cookie-names
+      "GET / HTTP/1.1\r\nCookie: a=1;b=2\r\nX: y\r\ncookie: c=3\r\nCookie: d=4\r\n\r\n")
+    "cookies from several Cookie fields keep their order")
+
+  ; a repeat after 13 names is where a 16-slot open-addressing map grows
+  (let [names [@"X-0"
+               @"X-1"
+               @"X-2"
+               @"X-3"
+               @"X-4"
+               @"X-5"
+               @"X-6"
+               @"X-7"
+               @"X-8"
+               @"X-9"
+               @"X-10"
+               @"X-11"
+               @"X-12"
+               @"X-0"]]
+    (assert-equal test
+      &(names-field-by-field &names)
+      &(header-names &names)
+      "header keys iterate as in a map built field by field"))
 
   (assert-equal test
     200
