@@ -382,9 +382,39 @@ attribute, whatever order the two appear in.")
 (defn header-values [hdrs name]
   (let [len (String.length name)]
     (Map.kv-reduce
-      &(fn [acc k v] (if (header-name= k name len) (Array.concat &[acc @v]) acc))
+      &(fn [acc k v]
+        (if (header-name= k name len)
+          (Array.reduce &(fn [a x] (Array.push-back a @x)) acc v)
+          acc))
       (the (Array String) [])
       hdrs)))
+
+(private header-map)
+(hidden header-map)
+(defn header-map [fields]
+  (let-do [headers (the (Map String (Array String)) {})
+           index (the (Map String Int) {})
+           names (the (Array String) [])
+           rest (the (Array (Array String)) [])]
+    (for [i 0 (Array.length fields)]
+      (let-do [k (Pair.a (Array.unsafe-nth fields i))
+               v (Pair.b (Array.unsafe-nth fields i))]
+        (when (Map.contains? &headers k)
+          (match (Map.get-maybe &index k)
+            (Maybe.Just g) (Array.push-back! (Array.unsafe-nth &rest g) @v)
+            (Maybe.Nothing)
+              (do
+                (set! index (Map.put index k &(Array.length &rest)))
+                (Array.push-back! &names @k)
+                (Array.push-back! &rest [@v]))))
+        ; one update per field: growth, and so key order, follows the update count
+        (Map.update-with-default! &headers k &id [@v])))
+    (for [g 0 (Array.length &names)]
+      (let [vs (Array.unsafe-nth &rest g)
+            fill (fn [first]
+              (Array.reduce &(fn [a x] (Array.push-back a @x)) first vs))]
+        (set! headers (Map.update headers (Array.unsafe-nth &names g) &fill))))
+    headers))
 
 (private transfer-encoding-chunked?)
 (hidden transfer-encoding-chunked?)
@@ -547,7 +577,7 @@ empty line after the headers.")
                             &err))
                       (Result.Success uri)
                         (let-do [pos (+ first-eol 2)
-                                 headers (the (Map String (Array String)) {})
+                                 fields (the (Array (Pair String String)) [])
                                  cookies (the (Array Cookie) [])
                                  body @""
                                  failed @""
@@ -583,15 +613,11 @@ empty line after the headers.")
                                           (Result.Error err)
                                             (do (set! failed err) (break))
                                           (Result.Success arr)
-                                            (set! cookies
-                                                  (Array.concat &[cookies arr])))
-                                        (set! headers
-                                              (Map.update-with-default headers
-                                                                       k
-                                                                       &(fn [h]
-                                                                         (Array.push-back h
-                                                                                          @v))
-                                                                       [])))
+                                            (foreach [c &arr]
+                                                     (Array.push-back! &cookies
+                                                                       @c)))
+                                        (Array.push-back! &fields
+                                                          (Pair.init @k @v)))
                                       (set! pos (+ eol 2))))))))
                           (cond
                             (/= &failed "")
@@ -601,11 +627,12 @@ empty line after the headers.")
                             (not ended)
                               (Result.Error
                                 @"Malformed request: no empty line after the headers")
-                            (conflicting-lengths? &headers)
-                              (Result.Error
-                                @"Malformed request: conflicting Content-Length values")
-                            (Result.Success
-                              (init @verb @version uri cookies headers body))))))))))))))
+                            (let [headers (header-map &fields)]
+                              (if (conflicting-lengths? &headers)
+                                (Result.Error
+                                  @"Malformed request: conflicting Content-Length values")
+                                (Result.Success
+                                  (init @verb @version uri cookies headers body))))))))))))))))
 
   (doc header "gets the first value of a header by name (case-insensitive).
 Returns `(Maybe String)`.")
@@ -710,7 +737,7 @@ it will return a `(Success Response)`.")
                             code-str))
                       (Maybe.Just status-code)
                         (let-do [pos (+ first-eol 2)
-                                 headers (the (Map String (Array String)) {})
+                                 fields (the (Array (Pair String String)) [])
                                  cookies (the (Array Cookie) [])
                                  body @""
                                  failed @""]
@@ -746,13 +773,8 @@ it will return a `(Success Response)`.")
                                             (do (set! failed err) (break))
                                           (Result.Success c)
                                             (Array.push-back! &cookies c))
-                                        (set! headers
-                                              (Map.update-with-default headers
-                                                                       k
-                                                                       &(fn [h]
-                                                                         (Array.push-back h
-                                                                                          @v))
-                                                                       [])))
+                                        (Array.push-back! &fields
+                                                          (Pair.init @k @v)))
                                       (set! pos (+ eol 2))))))))
                           (if (/= &failed "")
                             (Result.Error
@@ -763,7 +785,7 @@ it will return a `(Success Response)`.")
                                     @message
                                     @version
                                     cookies
-                                    headers
+                                    (header-map &fields)
                                     body))))))))))))))
 
   (doc header "gets the first value of a header by name (case-insensitive).
