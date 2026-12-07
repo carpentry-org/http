@@ -524,26 +524,171 @@ a server-wide `OPTIONS`.")
          (and (= (scan-token line 0 colon) colon)
               (= (String.index-of-any-from line &[\return \newline] -1) -1))))
 
-  (private conflicting-lengths?)
-  (hidden conflicting-lengths?)
-  (defn conflicting-lengths? [hdrs]
-    (let [ls (Array.copy-map &String.trim
-                             &(String.split-by
-                               &(String.join ","
-                                             &(header-values hdrs
-                                                             "content-length"))
-                               &[\,]))
-          l0 (Array.unsafe-first &ls)]
-      (Array.any? &(fn [l] (/= l l0)) &ls)))
+  (private scan-hex)
+  (hidden scan-hex)
+  (defn scan-hex [s i len]
+    (let-do [j i]
+      (while (and (< j len)
+                  (let [c (String.char-at s j)]
+                    (or (Char.num? c) (> (String.index-of "abcdefABCDEF" c) -1))))
+        (set! j (Int.inc j)))
+      j))
+
+  (private host-char?)
+  (hidden host-char?)
+  ; RFC 3986 unreserved or sub-delims
+  (defn host-char? [c]
+    (or (Char.alphanum? c) (> (String.index-of "-._~!$&'()*+,;=" c) -1)))
+
+  (private ipv4?)
+  (hidden ipv4?)
+  (defn ipv4? [s]
+    (let [parts (String.split-by s &[\.])]
+      (and (= (Array.length &parts) 4)
+           (Array.all?
+             &(fn [p]
+               (let [n (String.length p)]
+                 (and
+                   (or (= n 1) (and (<= n 3) (/= (String.char-at p 0) \0)))
+                   (match (parse-digits p) (Maybe.Just d) (<= d 255) _ false))))
+             &parts))))
+
+  (private ipv6?)
+  (hidden ipv6?)
+  (defn ipv6? [s]
+    (let-do [len (String.length s)
+             elided (String.byte-starts-with? s "::")
+             ok (or elided (not (String.byte-starts-with? s ":")))
+             i (if elided 2 0)
+             groups 0]
+      (while (and ok (< i len))
+        (let [j (scan-hex s i len)]
+          (cond
+            (and (< j len) (= (String.char-at s j) \.))
+              (do
+                (set! ok (ipv4? &(String.byte-slice s i len)))
+                (set! groups (+ groups 2))
+                (set! i len))
+            (or (= j i) (> (- j i) 4)) (set! ok false)
+            (= j len) (do (set! groups (Int.inc groups)) (set! i len))
+            (or (/= (String.char-at s j) \:) (= (Int.inc j) len))
+              (set! ok false)
+            (= (String.char-at s (Int.inc j)) \:)
+              (do
+                (set! ok (not elided))
+                (set! elided true)
+                (set! groups (Int.inc groups))
+                (set! i (+ j 2)))
+            (do (set! groups (Int.inc groups)) (set! i (Int.inc j))))))
+      (and ok (if elided (< groups 8) (= groups 8)))))
+
+  (private ip-literal?)
+  (hidden ip-literal?)
+  ; what an RFC 3986 IP-literal holds between its brackets
+  (defn ip-literal? [s]
+    (let-do [len (String.length s)
+             dot (scan-hex s 1 len)
+             future (and
+               (or (String.byte-starts-with? s "v")
+                   (String.byte-starts-with? s "V"))
+               (and (> dot 1)
+                    (and (< dot (Int.dec len)) (= (String.char-at s dot) \.))))]
+      (for [k (Int.inc dot) len]
+        (let [c (String.char-at s k)]
+          (unless (or (host-char? c) (= c \:)) (set! future false))))
+      (or future (ipv6? s))))
+
+  (private host-value?)
+  (hidden host-value?)
+  ; RFC 9110 §7.2: uri-host [ ":" port ]
+  (defn host-value? [s]
+    (let-do [len (String.length s)
+             i 0
+             ok true]
+      (if (String.byte-starts-with? s "[")
+        (let [close (String.index-of s \])]
+          (if (and (> close 0) (ip-literal? &(String.byte-slice s 1 close)))
+            (set! i (Int.inc close))
+            (set! ok false)))
+        (while (< i len)
+          (let [c (String.char-at s i)]
+            (cond
+              (host-char? c) (set! i (Int.inc i))
+              (and (= c \%) (= (scan-hex s (Int.inc i) (+ i 3)) (+ i 3)))
+                (set! i (+ i 3))
+              (break)))))
+      (and ok
+           (or (= i len)
+               (and (= (String.char-at s i) \:)
+                    (let [p (String.byte-slice s (Int.inc i) len)]
+                      (or (String.empty? &p) (Maybe.just? &(parse-digits &p)))))))))
+
+  (private http11?)
+  (hidden http11?)
+  ; HTTP/1.x with x >= 1 is processed as HTTP/1.1 (RFC 9110 §6.2)
+  (defn http11? [version]
+    (and (= (String.length version) 8)
+         (and
+           (String.byte-starts-with? version "HTTP/1.")
+           (> (String.index-of "123456789" (String.char-at version 7)) -1))))
+
+  (private head-error)
+  (hidden head-error)
+  ; the first Content-Length, Transfer-Encoding or Host problem in `fields`
+  (defn head-error [fields version]
+    (let-do [lengths (the (Array String) [])
+             te false
+             final @""
+             hosts (the (Array String) [])]
+      (foreach [f fields]
+               (let [k (Pair.a f)
+                     v (Pair.b f)]
+                 (cond
+                   (header-name= k "content-length" 14)
+                     (foreach [l &(String.split-by v &[\,])]
+                              (Array.push-back! &lengths (String.trim l)))
+                   (header-name= k "transfer-encoding" 17)
+                     (do
+                       (set! te true)
+                       (foreach [c &(split-outside-quotes v \,)]
+                                (let [t (String.trim c)]
+                                  (unless (String.empty? &t)
+                                    (set! final (String.ascii-to-lower &t))))))
+                   (header-name= k "host" 4) (Array.push-back! &hosts @v)
+                   ())))
+      (cond
+        (Array.any? &(fn [l] (Maybe.nothing? &(parse-digits l))) &lengths)
+          (Maybe.Just @"Malformed request: invalid Content-Length value")
+        (and (not (Array.empty? &lengths))
+             (let [l0 (Array.unsafe-first &lengths)]
+               (Array.any? &(fn [l] (/= l l0)) &lengths)))
+          (Maybe.Just @"Malformed request: conflicting Content-Length values")
+        (and te (/= &final "chunked"))
+          (Maybe.Just
+            @"Malformed request: chunked is not the final transfer coding")
+        (> (Array.length &hosts) 1)
+          (Maybe.Just @"Malformed request: more than one Host header")
+        (Array.empty? &hosts)
+          (if (http11? version)
+            (Maybe.Just @"Malformed request: no Host header")
+            (Maybe.Nothing))
+        (not (host-value? (Array.unsafe-first &hosts)))
+          (Maybe.Just
+            (fmt "Malformed request: invalid Host '%s'"
+                 (Array.unsafe-first &hosts)))
+        (Maybe.Nothing))))
 
   (doc parse "parses a HTTP request from a string `txt`.
 
 Returns an `(Error String)` holding the error message if it fails, otherwise
 it will return a `(Success Request)`.
 
-A head a server must reject is an error: a field name that is not a token, a
-CR or LF outside a line ending, `Content-Length` fields that disagree, or no
-empty line after the headers.")
+A head a server must reject is an error: a CR in the request line, a field
+name that is not a token, a CR or LF inside a field line, no empty line after
+the headers, a `Content-Length` that is not a decimal number or disagrees with
+another, a `Transfer-Encoding` whose final coding is not `chunked`, or a
+`Host` that is repeated, is not a host with an optional port, or is missing
+from an HTTP/1.1 request.")
   (defn parse [txt]
     (let [len (String.length txt)
           first-eol (String.find-crlf txt 0 len)]
@@ -552,9 +697,12 @@ empty line after the headers.")
         (let [first-line &(String.byte-slice txt 0 first-eol)]
           ; Parse request line: VERB SP URI SP VERSION
           (let [sp1 (String.index-of first-line \space)]
-            (if (= sp1 -1)
-              (Result.Error
-                (fmt "Malformed request: found first line '%s'" first-line))
+            (cond
+              (> (String.index-of first-line \return) -1)
+                (Result.Error @"Malformed request: bare CR in the request line")
+              (= sp1 -1)
+                (Result.Error
+                  (fmt "Malformed request: found first line '%s'" first-line))
               (let [rest-start (Int.inc sp1)
                     sp2-search (String.index-of-from first-line
                                                      \space
@@ -627,12 +775,16 @@ empty line after the headers.")
                             (not ended)
                               (Result.Error
                                 @"Malformed request: no empty line after the headers")
-                            (let [headers (header-map &fields)]
-                              (if (conflicting-lengths? &headers)
-                                (Result.Error
-                                  @"Malformed request: conflicting Content-Length values")
+                            (match (head-error &fields version)
+                              (Maybe.Just e) (Result.Error e)
+                              (Maybe.Nothing)
                                 (Result.Success
-                                  (init @verb @version uri cookies headers body))))))))))))))))
+                                  (init @verb
+                                        @version
+                                        uri
+                                        cookies
+                                        (header-map &fields)
+                                        body)))))))))))))))
 
   (doc header "gets the first value of a header by name (case-insensitive).
 Returns `(Maybe String)`.")
