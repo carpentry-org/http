@@ -480,7 +480,7 @@
 (defn header-names [names]
   (match (Request.parse
       &(String.concat
-        &[@"GET / HTTP/1.1\r\n" (String.join ": v\r\n" names) @": v\r\n\r\n"]))
+        &[@"GET / HTTP/1.0\r\n" (String.join ": v\r\n" names) @": v\r\n\r\n"]))
     (Result.Success r) (Map.keys (Request.headers &r))
     (Result.Error _) []))
 
@@ -638,55 +638,133 @@
     "a request line alone is rejected")
 
   (assert-equal test
+    "Malformed request: bare CR in the request line"
+    &(parse-error "GET /\r HTTP/1.1\r\nHost: x\r\n\r\n")
+    "a bare CR in the request line is rejected")
+
+  (assert-equal test
+    "Malformed request: invalid Content-Length value"
+    &(parse-error "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n")
+    "a Content-Length that is not a number is rejected")
+
+  (assert-equal test
+    "Malformed request: invalid Content-Length value"
+    &(parse-error
+      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\n\r\nhello")
+    "a Content-Length with a sign is rejected")
+
+  (assert-equal test
+    "Malformed request: chunked is not the final transfer coding"
+    &(parse-error
+      "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n")
+    "a Transfer-Encoding that does not end with chunked is rejected")
+
+  (assert-equal test
+    "Malformed request: chunked is not the final transfer coding"
+    &(parse-error
+      "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\ntransfer-encoding: gzip\r\n\r\n")
+    "the final transfer coding comes from the last Transfer-Encoding line")
+
+  (assert-equal test
+    "Malformed request: no Host header"
+    &(parse-error "GET / HTTP/1.1\r\n\r\n")
+    "an HTTP/1.1 request without Host is rejected")
+
+  (assert-equal test
+    "Malformed request: no Host header"
+    &(parse-error "GET / HTTP/1.2\r\nX: y\r\n\r\n")
+    "a later HTTP/1.x request without Host is rejected")
+
+  (assert-equal test
+    "Malformed request: more than one Host header"
+    &(parse-error "GET / HTTP/1.0\r\nHost: a\r\nhost: a\r\n\r\n")
+    "two Host field lines are rejected, even in HTTP/1.0")
+
+  (assert-equal test
+    "Malformed request: invalid Host 'user@example.com'"
+    &(parse-error "GET / HTTP/1.1\r\nHost: user@example.com\r\n\r\n")
+    "a Host with userinfo is rejected")
+
+  (assert-equal test
+    "Malformed request: invalid Host '[::1::2]'"
+    &(parse-error "GET / HTTP/1.1\r\nHost: [::1::2]\r\n\r\n")
+    "a Host IP-literal that is not an IPv6 address is rejected")
+
+  (assert-equal test
+    "Malformed request: invalid Host 'example.com:80a'"
+    &(parse-error "GET / HTTP/1.1\r\nHost: example.com:80a\r\n\r\n")
+    "a Host port that is not all digits is rejected")
+
+  (assert-equal test
+    "ok"
+    &(parse-error "GET / HTTP/1.1\r\nHost:\r\n\r\n")
+    "an empty Host is accepted")
+
+  (assert-equal test
+    "[::1]:8080"
+    &(parse-header "GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n" "Host")
+    "an IPv6-literal Host with a port is accepted")
+
+  (assert-equal test
+    "ok"
+    &(parse-error "GET / HTTP/1.0\r\n\r\n")
+    "an HTTP/1.0 request may omit Host")
+
+  (assert-true test
+    (req-chunked?
+      "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")
+    "a Transfer-Encoding that ends with chunked is accepted")
+
+  (assert-equal test
     "v"
     &(parse-header
-      "GET / HTTP/1.1\r\n!#$%&'*+-.^_`|~09: v\r\n\r\n"
+      "GET / HTTP/1.1\r\nHost: x\r\n!#$%&'*+-.^_`|~09: v\r\n\r\n"
       "!#$%&'*+-.^_`|~09")
     "a field name may use every tchar")
 
   (assert-equal test
     ""
-    &(parse-header "GET / HTTP/1.1\r\nX-Empty:\r\n\r\n" "X-Empty")
+    &(parse-header "GET / HTTP/1.1\r\nHost: x\r\nX-Empty:\r\n\r\n" "X-Empty")
     "a field value may be empty")
 
   (assert-equal test
     "a b\tc"
-    &(parse-header "GET / HTTP/1.1\r\nX: \t a b\tc \t\r\n\r\n" "X")
+    &(parse-header "GET / HTTP/1.1\r\nHost: x\r\nX: \t a b\tc \t\r\n\r\n" "X")
     "a field value keeps inner whitespace and loses its OWS")
 
   (assert-equal test
     "hi"
     &(parse-body
-      "POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi")
+      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi")
     "repeated identical Content-Length fields are accepted")
 
   (assert-equal test
     "hi"
-    &(parse-body "POST / HTTP/1.1\r\nContent-Length: 2, 2\r\n\r\nhi")
+    &(parse-body "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2, 2\r\n\r\nhi")
     "a Content-Length list of identical values is accepted")
 
   (assert-equal test
     "ok"
-    &(parse-error "GET / HTTP/1.1\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n")
+    &(parse-error "GET / HTTP/1.1\r\nHost: x\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n")
     "repeated fields other than Content-Length may differ")
 
   (assert-equal test
     "1,2,3"
     &(exact-values
-      "GET / HTTP/1.1\r\nX-A: 1\r\nX-B: b\r\nX-A: 2\r\nX-A: 3\r\n\r\n"
+      "GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nX-B: b\r\nX-A: 2\r\nX-A: 3\r\n\r\n"
       "X-A")
     "repeated fields keep their values in order")
 
   (assert-equal test
     "1,3|2"
-    &(let [s "GET / HTTP/1.1\r\nX-A: 1\r\nx-a: 2\r\nX-A: 3\r\n\r\n"]
+    &(let [s "GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nx-a: 2\r\nX-A: 3\r\n\r\n"]
       (String.concat &[(exact-values s "X-A") @"|" (exact-values s "x-a")]))
     "field names differing in case stay separate keys")
 
   (assert-equal test
     "a,b,c,d"
     &(cookie-names
-      "GET / HTTP/1.1\r\nCookie: a=1;b=2\r\nX: y\r\ncookie: c=3\r\nCookie: d=4\r\n\r\n")
+      "GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1;b=2\r\nX: y\r\ncookie: c=3\r\nCookie: d=4\r\n\r\n")
     "cookies from several Cookie fields keep their order")
 
   ; a repeat after 13 names is where a 16-slot open-addressing map grows
@@ -773,7 +851,7 @@
     "server-error? true for 500")
 
   (assert-equal test
-    &(let [req (Request.get (URI.zero) [] {} @"")]
+    &(let [req (Request.get (URI.zero) [] {@"Host" [@"x"]} @"")]
       (match (Request.parse &(Request.str &req))
         (Result.Success r) @(Request.verb &r)
         _ @""))
@@ -1180,7 +1258,7 @@
 
   (assert-equal test
     2
-    (match (Request.parse "GET / HTTP/1.1\r\ncookie: a=1;b=2\r\n\r\n")
+    (match (Request.parse "GET / HTTP/1.1\r\nHost: x\r\ncookie: a=1;b=2\r\n\r\n")
       (Result.Success r) (Array.length (Request.cookies &r))
       _ 0)
     "lowercase 'cookie:' header is recognized")
@@ -1206,7 +1284,8 @@
     "Status.reason for unknown code")
 
   (assert-true test
-    (match (Request.parse "GET / HTTP/1.1\r\nContent-Type: text/html\r\n\r\n")
+    (match (Request.parse
+        "GET / HTTP/1.1\r\nHost: x\r\nContent-Type: text/html\r\n\r\n")
       (Result.Success r)
         (match (Request.header &r "content-type")
           (Maybe.Just v) (= &v "text/html")
@@ -2807,22 +2886,26 @@
     "chunked? false when chunked is not among the codings")
 
   (assert-true test
-    (req-chunked? "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    (req-chunked?
+      "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
     "Request.chunked? true for Transfer-Encoding: chunked")
 
   (assert-true test
     (req-chunked?
-      "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n")
+      "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n")
     "Request.chunked? true when chunked is on a second Transfer-Encoding line")
 
   (assert-true test
     (req-chunked?
-      "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n")
+      "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n")
     "Request.chunked? folds Transfer-Encoding lines that differ only in case")
 
   (assert-false test
-    (req-chunked?
-      "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: deflate\r\n\r\n")
+    (Request.chunked?
+      &(Request.get (URI.zero)
+                    []
+                    {@"Transfer-Encoding" [@"gzip" @"deflate"]}
+                    @""))
     "Request.chunked? false when no Transfer-Encoding line lists chunked")
 
   (assert-false test
