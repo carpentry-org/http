@@ -666,6 +666,30 @@
     "the final transfer coding comes from the last Transfer-Encoding line")
 
   (assert-equal test
+    "Malformed request: invalid Content-Length value"
+    &(parse-error
+      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\v\r\n\r\nhello")
+    "a Content-Length ending in VT is rejected")
+
+  (assert-equal test
+    "Malformed request: invalid Content-Length value"
+    &(parse-error
+      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: \f5\r\n\r\nhello")
+    "a Content-Length starting with FF is rejected")
+
+  (assert-equal test
+    "Malformed request: chunked is not the final transfer coding"
+    &(parse-error
+      "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\f\r\n\r\n")
+    "a Transfer-Encoding of chunked and FF is rejected")
+
+  (assert-equal test
+    "hello"
+    &(parse-body
+      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length:\t5 , 5\t\r\n\r\nhello")
+    "SP and HTAB around Content-Length elements are trimmed")
+
+  (assert-equal test
     "Malformed request: no Host header"
     &(parse-error "GET / HTTP/1.1\r\n\r\n")
     "an HTTP/1.1 request without Host is rejected")
@@ -696,6 +720,16 @@
     "a Host port that is not all digits is rejected")
 
   (assert-equal test
+    "Malformed request: invalid Host 'example.com\v'"
+    &(parse-error "GET / HTTP/1.1\r\nHost: example.com\v\r\n\r\n")
+    "a Host ending in VT is rejected")
+
+  (assert-equal test
+    "example.com"
+    &(parse-header "GET / HTTP/1.1\r\nHost: \t example.com \t\r\n\r\n" "Host")
+    "SP and HTAB around a Host are trimmed")
+
+  (assert-equal test
     "ok"
     &(parse-error "GET / HTTP/1.1\r\nHost:\r\n\r\n")
     "an empty Host is accepted")
@@ -714,6 +748,11 @@
     (req-chunked?
       "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")
     "a Transfer-Encoding that ends with chunked is accepted")
+
+  (assert-true test
+    (req-chunked?
+      "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\t,  chunked\t\r\n\r\n")
+    "SP and HTAB around transfer codings are trimmed")
 
   (assert-equal test
     "v"
