@@ -516,13 +516,22 @@ a server-wide `OPTIONS`.")
   (defn patch [uri cookies headers body]
     (request @"PATCH" uri cookies headers body))
 
+  (private ctl-free?)
+  (hidden ctl-free?)
+  ; whether `s` has no control character but HTAB (RFC 9110 §5.5)
+  (defn ctl-free? [s]
+    (let-do [ok true
+             n (String.length s)]
+      (for [i 0 n]
+        (let [c (Char.to-int (String.char-at s i))]
+          (when (or (= c 127) (and (< c 32) (/= c 9))) (set! ok false))))
+      ok))
+
   (private field-line?)
   (hidden field-line?)
-  ; whether `line` has a token before `colon` and no CR or LF
+  ; whether `line` has a token before `colon` and no control character
   (defn field-line? [line colon]
-    (and (> colon 0)
-         (and (= (scan-token line 0 colon) colon)
-              (= (String.index-of-any-from line &[\return \newline] -1) -1))))
+    (and (> colon 0) (and (= (scan-token line 0 colon) colon) (ctl-free? line))))
 
   (private scan-hex)
   (hidden scan-hex)
@@ -632,19 +641,6 @@ a server-wide `OPTIONS`.")
            (String.byte-starts-with? version "HTTP/1.")
            (> (String.index-of "123456789" (String.char-at version 7)) -1))))
 
-  (private trim-ows)
-  (hidden trim-ows)
-  ; `s` without the SP and HTAB at either end (RFC 9110 §5.6.3 OWS)
-  (defn trim-ows [s]
-    (let-do [i 0
-             j (String.length s)]
-      (while (and (< i j) (> (String.index-of " \t" (String.char-at s i)) -1))
-        (set! i (Int.inc i)))
-      (while (and (< i j)
-                  (> (String.index-of " \t" (String.char-at s (Int.dec j))) -1))
-        (set! j (Int.dec j)))
-      (String.byte-slice s i j)))
-
   (private head-error)
   (hidden head-error)
   ; the first Content-Length, Transfer-Encoding or Host problem in `fields`
@@ -659,12 +655,12 @@ a server-wide `OPTIONS`.")
                  (cond
                    (header-name= k "content-length" 14)
                      (foreach [l &(String.split-by v &[\,])]
-                              (Array.push-back! &lengths (trim-ows l)))
+                              (Array.push-back! &lengths (String.trim l)))
                    (header-name= k "transfer-encoding" 17)
                      (do
                        (set! te true)
                        (foreach [c &(split-outside-quotes v \,)]
-                                (let [t (trim-ows c)]
+                                (let [t (String.trim c)]
                                   (unless (String.empty? &t)
                                     (set! final (String.ascii-to-lower &t))))))
                    (header-name= k "host" 4) (Array.push-back! &hosts @v)
@@ -765,7 +761,7 @@ from an HTTP/1.1 request.")
                                     (do (set! failed @line) (break))
                                     (let-do [k &(String.byte-slice line 0 colon)
                                              lk &(String.ascii-to-lower k)
-                                             v &(trim-ows
+                                             v &(String.trim
                                                &(String.byte-slice line
                                                                    (Int.inc colon)
                                                                    (String.length line)))]

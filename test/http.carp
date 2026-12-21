@@ -666,19 +666,19 @@
     "the final transfer coding comes from the last Transfer-Encoding line")
 
   (assert-equal test
-    "Malformed request: invalid Content-Length value"
+    "Malformed request: found header 'Content-Length: 5\v'"
     &(parse-error
       "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\v\r\n\r\nhello")
     "a Content-Length ending in VT is rejected")
 
   (assert-equal test
-    "Malformed request: invalid Content-Length value"
+    "Malformed request: found header 'Content-Length: \f5'"
     &(parse-error
       "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: \f5\r\n\r\nhello")
     "a Content-Length starting with FF is rejected")
 
   (assert-equal test
-    "Malformed request: chunked is not the final transfer coding"
+    "Malformed request: found header 'Transfer-Encoding: chunked\f'"
     &(parse-error
       "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\f\r\n\r\n")
     "a Transfer-Encoding of chunked and FF is rejected")
@@ -720,9 +720,19 @@
     "a Host port that is not all digits is rejected")
 
   (assert-equal test
-    "Malformed request: invalid Host 'example.com\v'"
+    "Malformed request: found header 'Host: example.com\v'"
     &(parse-error "GET / HTTP/1.1\r\nHost: example.com\v\r\n\r\n")
     "a Host ending in VT is rejected")
+
+  (assert-equal test
+    "Malformed request: found header 'X: a\vb'"
+    &(parse-error "GET / HTTP/1.1\r\nHost: x\r\nX: a\vb\r\n\r\n")
+    "a control character inside any field value is rejected")
+
+  (assert-equal test
+    "a	é"
+    &(parse-header "GET / HTTP/1.1\r\nHost: x\r\nX: a\té\r\n\r\n" "X")
+    "HTAB and non-ASCII bytes inside a field value are kept")
 
   (assert-equal test
     "example.com"
