@@ -516,13 +516,22 @@ a server-wide `OPTIONS`.")
   (defn patch [uri cookies headers body]
     (request @"PATCH" uri cookies headers body))
 
+  (private ctl-free?)
+  (hidden ctl-free?)
+  ; whether `s` has no control character but HTAB (RFC 9110 §5.5)
+  (defn ctl-free? [s]
+    (let-do [ok true
+             n (String.length s)]
+      (for [i 0 n]
+        (let [c (Char.to-int (String.char-at s i))]
+          (when (or (= c 127) (and (< c 32) (/= c 9))) (set! ok false))))
+      ok))
+
   (private field-line?)
   (hidden field-line?)
-  ; whether `line` has a token before `colon` and no CR or LF
+  ; whether `line` has a token before `colon` and no control character
   (defn field-line? [line colon]
-    (and (> colon 0)
-         (and (= (scan-token line 0 colon) colon)
-              (= (String.index-of-any-from line &[\return \newline] -1) -1))))
+    (and (> colon 0) (and (= (scan-token line 0 colon) colon) (ctl-free? line))))
 
   (private scan-hex)
   (hidden scan-hex)
