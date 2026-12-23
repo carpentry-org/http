@@ -100,7 +100,11 @@ Returns -1 if not found.")
 (defn blank-out [s chars]
   (if (null? (strpbrk (String.cstr s) (String.cstr chars)))
     @s
-    (String.join " " &(String.split-by s &(String.chars chars)))))
+    (let [cs (String.to-bytes chars)]
+      (String.from-bytes
+        &(Array.endo-map
+          &(fn [b] (if (Array.contains? &cs &b) 32b b))
+          (String.to-bytes s))))))
 
 (private append-unbroken)
 (hidden append-unbroken)

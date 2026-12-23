@@ -3231,6 +3231,16 @@
     &(resp-with "X\r\nB" "1")
     "Response.str writes a CR LF in a header name as spaces")
   (assert-equal test
+    "HTTP/1.1 200 OK\r\nX: a;\tb\r\nX: c d\r\n\r\n1\r\n2"
+    &(Response.str
+      &(Response.init 200
+                      @"OK"
+                      @"HTTP/1.1"
+                      []
+                      {@"X" [@"a;\tb" @"c\nd"]}
+                      @"1\r\n2"))
+    "Response.str writes a LF in every value as a space and leaves ; tab and body alone")
+  (assert-equal test
     "HTTP/1.1  A: 1 200 OK  B: 1\r\n\r\nhi"
     &(Response.str
       &(Response.init 200 @"OK\r\nB: 1" @"HTTP/1.1\r\nA: 1" [] {} @"hi"))
@@ -3279,6 +3289,15 @@
                     {@"X\r\nA" [@"b\r\nC: 1"]}
                     @""))
     "Request.str writes a CR LF in a header or a cookie as spaces")
+  (assert-equal test
+    "GET / HTTP/1.1\r\nCookie: a=b=c,d;e=f G: 1\r\n\r\n1\r\n2"
+    &(Request.str
+      &(Request.get (URI.zero)
+                    [(cookie-with "a" "b=c,d" "/" "")
+                     (cookie-with "e" "f\nG: 1" "/" "")]
+                    {}
+                    @"1\r\n2"))
+    "Request.str writes a LF in every cookie as a space and leaves = , and body alone")
   (assert-equal test
     "GET /a%20b%0D%0AX:%201 HTTP/1.1\r\n\r\n"
     &(request-line "http://h.example/a b\r\nX: 1")
