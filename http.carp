@@ -909,20 +909,31 @@ i.e. its `Transfer-Encoding` header lists `chunked` (case-insensitively). Decode
 such a body with `TransferEncoding.dechunk`.")
   (defn chunked? [r] (transfer-encoding-chunked? (headers r))))
 
+(doc body-bytes "returns the bytes of a message body, which is a `String` or an
+`(Array Byte)`.")
+; the lifetime is named so that a program can load two versions of this file
+(definterface body-bytes (λ [(Ref a q)] (Array Byte)))
+(implements body-bytes String.to-bytes)
+
+(hidden copy-bytes)
+(defn copy-bytes [b] (the (Array Byte) @b))
+(implements body-bytes copy-bytes)
+
 (doc Response "is a response data type. It holds the `code` of the request, the
-`version`, the `message`, the `cookies`, the `headers`, and the `body`.")
+`version`, the `message`, the `cookies`, the `headers`, and the `body`, which is
+an `(Array Byte)`. [`body-string`](#body-string) returns the body as text.")
 (deftype Response
   [code Int
    message String
    version String
    cookies (Array Cookie)
    headers (Map String (Array String))
-   body String])
+   body (Array Byte)])
 
 (defmodule Response
-  (doc str "stringifies the response as it looks on the wire. A CR or LF in the
-version, the message or a header is written as a space.")
-  (defn str [r]
+  (private wire-buf)
+  (hidden wire-buf)
+  (defn wire-buf [r]
     (let-do [sb (StringBuf.create)]
       (append-unbroken &sb (version r))
       (StringBuf.append-char &sb \space)
@@ -938,9 +949,38 @@ version, the message or a header is written as a space.")
                                 &(Cookie.set (Array.unsafe-nth (cookies r) i)))))
       (StringBuf.append-crlf &sb)
       (StringBuf.append-crlf &sb)
-      (StringBuf.append-str &sb (body r))
-      (StringBuf.into-string sb)))
+      (StringBuf.append-bytes &sb (body r))
+      sb))
+
+  (private text-bytes)
+  (hidden text-bytes)
+  ; the first `len` bytes of `s`, which may hold NULs
+  (defn text-bytes [s len]
+    (if (= (String.length s) len)
+      (String.to-bytes s)
+      (let-do [bytes (the (Array Byte) (Array.allocate len))]
+        (for [i 0 len]
+          (Array.aset-uninitialized! &bytes
+                                     i
+                                     (Char.to-byte (String.char-at s i))))
+        bytes)))
+
+  (doc to-bytes "returns the response as it goes on the wire. A CR or LF in the
+version, the message or a header is written as a space.")
+  (defn to-bytes [r]
+    (let [sb (wire-buf r)
+          len (StringBuf.length &sb)]
+      (text-bytes &(StringBuf.into-string sb) len)))
+
+  (doc str "stringifies the response as it looks on the wire, like
+[`to-bytes`](#to-bytes). A `String` ends at its first NUL byte, so a body with
+one is cut there.")
+  (defn str [r] (StringBuf.into-string (wire-buf r)))
   (implements str Response.str)
+
+  (doc body-string "returns the body as text. It ends at the first NUL byte, so
+only use this on a body you know is text.")
+  (defn body-string [r] (String.from-bytes (body r)))
 
   (doc ok? "checks whether the status code is less than 400.")
   (defn ok? [r] (< @(code r) 400))
@@ -960,22 +1000,28 @@ version, the message or a header is written as a space.")
         (set! j (Int.inc j)))
       j))
 
-  (doc parse "parses a HTTP response from a string `txt`.
+  (doc parse-bytes "parses a HTTP response from the bytes `data`. The body may
+hold any bytes; a NUL byte in the head is an error.
 
 Returns a `(Error String)` holding the error message if it fails, otherwise
 it will return a `(Success Response)`. A `Set-Cookie` header that
 [`Cookie.parse-set`](Cookie.html#parse-set) refuses is left out.")
-  (defn parse [txt]
-    (let [len (String.length txt)
+  (defn parse-bytes [data]
+    (let [txt &(String.from-bytes data)
+          len (Array.length data)
+          nul (String.length txt)
           first-eol (String.find-crlf txt 0 len)]
       (if (= first-eol -1)
         (Result.Error @"Malformed response: no line ending")
         (let [first-line &(String.byte-slice txt 0 first-eol)]
           ; Parse status line: VERSION SP CODE SP MESSAGE...
           (let [sp1 (String.index-of first-line \space)]
-            (if (= sp1 -1)
-              (Result.Error
-                (fmt "Malformed response: found first line '%s'" first-line))
+            (cond
+              (< nul first-eol)
+                (Result.Error @"Malformed response: NUL byte in the head")
+              (= sp1 -1)
+                (Result.Error
+                  (fmt "Malformed response: found first line '%s'" first-line))
               (let [code-start (skip-sp first-line (Int.inc sp1))
                     sp2 (String.index-of-from first-line \space code-start)]
                 (if (= sp2 -1)
@@ -998,28 +1044,21 @@ it will return a `(Success Response)`. A `Set-Cookie` header that
                         (let-do [pos (+ first-eol 2)
                                  fields (the (Array (Pair String String)) [])
                                  cookies (the (Array Cookie) [])
-                                 body @""
                                  failed @""]
-                          (while (< pos len)
+                          (while (and (String.empty? &failed) (< pos len))
                             (let [eol (String.find-crlf txt pos len)]
                               (cond
-                                (= eol -1)
-                                  (do
-                                    (set! body (String.byte-slice txt pos len))
-                                    (break))
-                                (= eol pos)
-                                  (do
-                                    (let [body-start (+ pos 2)]
-                                      (when (< body-start len)
-                                        (set! body
-                                              (String.byte-slice txt
-                                                                 body-start
-                                                                 len))))
-                                    (break))
+                                (= eol -1) (break)
+                                (= eol pos) (do (set! pos (+ pos 2)) (break))
+                                (< nul eol)
+                                  (set! failed
+                                        @"Malformed response: NUL byte in the head")
                                 (let [line &(String.byte-slice txt pos eol)
                                       colon (String.index-of line \:)]
                                   (if (= colon -1)
-                                    (do (set! failed @line) (break))
+                                    (set! failed
+                                          (fmt "Malformed response: found header '%s'"
+                                               line))
                                     (let-do [k &(String.byte-slice line 0 colon)
                                              lk &(String.ascii-to-lower k)
                                              v &(String.trim
@@ -1035,16 +1074,19 @@ it will return a `(Success Response)`. A `Set-Cookie` header that
                                                           (Pair.init @k @v)))
                                       (set! pos (+ eol 2))))))))
                           (if (/= &failed "")
-                            (Result.Error
-                              (fmt "Malformed response: found header '%s'"
-                                   &failed))
+                            (Result.Error failed)
                             (Result.Success
                               (init status-code
                                     @message
                                     @version
                                     cookies
                                     (header-map &fields)
-                                    body))))))))))))))
+                                    (text-bytes &(String.byte-slice txt pos len)
+                                                (- len pos))))))))))))))))
+
+  (doc parse "parses a HTTP response from a string `txt`, like
+[`parse-bytes`](#parse-bytes).")
+  (defn parse [txt] (parse-bytes &(String.to-bytes txt)))
 
   (doc header "gets the first value of a header by name (case-insensitive).
 Returns `(Maybe String)`.")
@@ -1052,7 +1094,7 @@ Returns `(Maybe String)`.")
 
   (doc chunked? "checks whether the response body is chunked transfer-encoded,
 i.e. its `Transfer-Encoding` header lists `chunked` (case-insensitively). Decode
-such a body with `TransferEncoding.dechunk`.")
+its [`body-string`](#body-string) with `TransferEncoding.dechunk`.")
   (defn chunked? [r] (transfer-encoding-chunked? (headers r))))
 
 (doc TransferEncoding "provides encoding and decoding for HTTP transfer codings.
@@ -1292,15 +1334,17 @@ zero-size chunk (RFC 7230 §4.1). The result decodes back to `body` via
 (defmodule Response
   (doc respond "builds an HTTP/1.1 response with status `code`, the standard
 reason phrase for that code (via `Status.reason`), the given `headers` and
-`body`, and a `Content-Length` header set to the body's byte length.")
+`body`, and a `Content-Length` header set to the body's byte length. The `body`
+is a `String` or an `(Array Byte)`, here and in the other builders.")
   (defn respond [code headers body]
-    (let [clen (fmt "%d" (String.length &body))]
+    (let [bytes (body-bytes &body)
+          clen (fmt "%d" (Array.length &bytes))]
       (init code
             (Status.reason code)
             @"HTTP/1.1"
             []
             (Map.put headers "Content-Length" &[clen])
-            body)))
+            bytes)))
 
   (doc with-header "returns `r` with `value` appended under header `name`; any
 existing values for `name` are kept.")
@@ -1339,7 +1383,7 @@ one adds none.")
           @"HTTP/1.1"
           []
           headers
-          @""))
+          []))
 
   (doc not-found "builds a `404 Not Found` response with `headers` and `body`.")
   (defn not-found [headers body] (respond Status.not-found headers body))
