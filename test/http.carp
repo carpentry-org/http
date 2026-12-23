@@ -456,6 +456,16 @@
             (fmt "%s=%s" (Cookie.name c) (Cookie.value c)))))
     (Result.Error e) e))
 
+; the cookies, the content type and the body of a response
+(defn resp-outline [s]
+  (match (Response.parse s)
+    (Result.Success r)
+      (fmt "%s | %s | %s"
+           &(String.join ", " &(Array.copy-map &Cookie.kv (Response.cookies &r)))
+           &(Maybe.from (Response.header &r "content-type") @"<none>")
+           (Response.body &r))
+    (Result.Error e) e))
+
 (defn parse-error [s] (match (Request.parse s) (Result.Error e) e _ @"ok"))
 
 (defn parse-header [s name]
@@ -1051,9 +1061,9 @@
 
   (assert-true test
     (match (Cookie.parse-set "id=abc; Expires=not a real date")
-      (Result.Error _) true
+      (Result.Success c) (Maybe.nothing? (Cookie.expires &c))
       _ false)
-    "parse-set rejects malformed Expires date")
+    "parse-set ignores malformed Expires date")
 
   (assert-true test
     (match (Cookie.parse-set "id=abc; Partitioned")
@@ -1194,9 +1204,41 @@
     &(canonical-set-cookie "id=abc; SameSite = Strict")
     "parse-set allows whitespace on both sides of an attribute’s =")
   (assert-equal test
-    "malformed path property in set-cookie, no value"
+    "id=abc; Path=/; SameSite=Lax"
     &(canonical-set-cookie "id=abc; Path")
-    "parse-set still rejects a Path attribute without a value")
+    "parse-set reads a Path attribute without a value as the default")
+  (assert-equal test
+    "id=abc; Path=/; SameSite=Lax"
+    &(canonical-set-cookie "id=abc; Path=/a; Path=")
+    "parse-set goes back to the default Path for a last Path that is empty")
+  (assert-equal test
+    "id=abc; Path=/a; SameSite=Lax"
+    &(canonical-set-cookie "id=abc; Path; Path=/a")
+    "parse-set takes the last Path when an earlier one has no value")
+  (assert-equal test
+    "id=abc; Path=/; SameSite=Lax"
+    &(canonical-set-cookie "id=abc; Path=a/b")
+    "parse-set reads a Path that does not start with a slash as the default")
+  (assert-equal test
+    "id=abc; Path=/; Domain=a.example; SameSite=Lax"
+    &(canonical-set-cookie "id=abc; Domain=a.example; Domain=; Domain")
+    "parse-set ignores a Domain that is empty or has no value")
+  (assert-equal test
+    "id=abc; Path=/; SameSite=Lax"
+    &(canonical-set-cookie "id=abc; SameSite=Strict; SameSite=Default")
+    "parse-set reads an unknown SameSite value as the default")
+  (assert-equal test
+    "id=abc; Path=/; SameSite=Lax"
+    &(canonical-set-cookie "id=abc; SameSite=None; SameSite")
+    "parse-set reads a SameSite without a value as the default")
+  (assert-equal test
+    "id=abc; Path=/; Secure; SameSite=Lax"
+    &(canonical-set-cookie "id=abc; Max-Age=3600.5; Max-Age; Expires; Secure")
+    "parse-set keeps reading after attributes it ignores")
+  (assert-equal test
+    "cookie malformed: empty name"
+    &(canonical-set-cookie " =abc; Path=/")
+    "parse-set rejects a cookie with an empty name")
 
   (assert-true test
     (match (Cookie.parse "session=YWJjZA==")
@@ -3233,9 +3275,24 @@
     &(expiry-verdict "id=abc; Max-Age=3600")
     "a positive Max-Age keeps the cookie alive")
   (assert-equal test
-    "malformed max-age value in set-cookie"
+    "live"
     &(expiry-verdict "id=abc; Max-Age=")
-    "an empty Max-Age is malformed rather than expiring the cookie")
+    "an empty Max-Age is ignored rather than expiring the cookie")
+  (assert-equal test
+    "live"
+    &(expiry-verdict
+      "id=abc; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=x")
+    "a Max-Age that cannot be read does not cost an earlier one its precedence")
+  (assert-equal test
+    "expired"
+    &(expiry-verdict
+      "id=abc; Max-Age=60; Max-Age=0; Expires=Thu, 01 Jan 2037 00:00:00 GMT; Max-Age=")
+    "the last Max-Age that can be read counts")
+  (assert-equal test
+    "expired"
+    &(expiry-verdict
+      "id=abc; Max-Age=+60; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+    "a Max-Age that cannot be read leaves the expiry to Expires")
   (assert-equal test
     "live"
     &(expiry-verdict "id=abc; Max-Age=+60")
@@ -3601,14 +3658,64 @@
     &(cookie-expiry "id=abc; Expires=Sunday, 06-Nov-94 08:49:37 GMT")
     "parse-set accepts an rfc850 Expires")
   (assert-equal test
-    "malformed expires date in set-cookie: unrecognized date format: not a real date"
+    "no expiry"
     &(cookie-expiry "id=abc; Expires=not a real date")
-    "parse-set still rejects an Expires in no known format")
+    "parse-set ignores an Expires that is not a date")
+  (assert-equal test
+    "1970-01-01 00:00:00"
+    &(cookie-expiry "id=abc; Expires=Thu, 1 Jan 1970 00:00:00 GMT")
+    "parse-set reads an Expires with a one-digit day")
+  (assert-equal test
+    "1970-01-01 00:00:00"
+    &(cookie-expiry "id=abc; Expires=Thu, 01 Jan 1970 00:00:00 +0000")
+    "parse-set reads an Expires with a zone other than GMT")
+  (assert-equal test
+    "1970-01-01 00:00:00"
+    &(cookie-expiry "id=abc; Expires=thu, 01-jan-1970 00:00:00")
+    "parse-set reads an Expires in lower case and without a zone")
+  (assert-equal test
+    "1970-01-01 00:00:00"
+    &(cookie-expiry
+      "id=abc; Expires=Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)")
+    "parse-set reads an Expires written by JavaScript’s Date")
+  (assert-equal test
+    "2021-06-09 10:18:14"
+    &(cookie-expiry "id=abc; Expires=10:18:14 Jun 09 21")
+    "parse-set reads a time before a day and a day before a year")
+  (assert-equal test
+    "2069-01-01 00:00:00"
+    &(cookie-expiry "id=abc; Expires=Tue, 01-Jan-69 00:00:00 GMT")
+    "a two-digit year of 69 in an Expires lands in the 2000s")
+  (assert-equal test
+    "1970-01-01 00:00:00"
+    &(cookie-expiry "id=abc; Expires=Thu, 1-Jan-70 00:00:00 UTC")
+    "a two-digit year of 70 in an Expires lands in the 1900s")
+  (assert-equal test
+    "no expiry"
+    &(cookie-expiry "id=abc; Expires=Wed, 31 Feb 2021 10:18:14 GMT")
+    "parse-set ignores an Expires on a day that does not exist")
+  (assert-equal test
+    "no expiry"
+    &(cookie-expiry "id=abc; Expires=Sat, 01 Jan 1600 00:00:00 GMT")
+    "parse-set ignores an Expires before 1601")
+  (assert-equal test
+    "no expiry"
+    &(cookie-expiry "id=abc; Expires=Wed, 09 Jun 10:18:14 GMT")
+    "parse-set ignores an Expires without a year")
   (assert-equal test
     "1970-01-01 00:00:01"
     &(resp-cookie-expiry
       "HTTP/1.1 200 OK\r\nSet-Cookie: sid=1; Expires=Thu, 01-Jan-1970 00:00:01 GMT; Path=/\r\n\r\n")
     "Response.parse accepts the standard cookie-deletion Set-Cookie header")
+  (assert-equal test
+    "a=1, b=2 | text/html | hi"
+    &(resp-outline
+      "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Expires=0\r\nSet-Cookie: flag; Path=/\r\nSet-Cookie: b=2\r\nContent-Type: text/html\r\n\r\nhi")
+    "Response.parse leaves out a bad cookie and keeps what follows it")
+  (assert-equal test
+    "no cookie"
+    &(resp-cookie-summary "HTTP/1.1 200 OK\r\nSet-Cookie:\r\n\r\n")
+    "Response.parse leaves out an empty Set-Cookie")
 
   ; ---- headers that are not valid UTF-8 ----
   (assert-false test
@@ -3645,6 +3752,13 @@
     &(cookie-summary
       &(String.append "id=abc; " &(String.append &(continuation 7) "=x")))
     "parse-set ignores a Set-Cookie attribute that is not valid UTF-8")
+  (assert-equal test
+    "1970-01-01 00:00:00"
+    &(cookie-expiry
+      &(String.append
+        "id=abc; Expires=Thu, 1 Jan 1970 00:00:00 "
+        &(continuation 7)))
+    "parse-set reads an Expires that is not valid UTF-8")
   (assert-equal test
     "sid=1"
     &(resp-cookie-summary

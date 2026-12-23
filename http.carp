@@ -257,73 +257,121 @@ instants, not as wall-clock readings.")
       (String.ascii-to-lower
         &(trim &(String.byte-slice p 0 (if (< eq 0) (String.length p) eq))))))
 
+  (private date-delimiter?)
+  (hidden date-delimiter?)
+  (defn date-delimiter? [c]
+    (or (= c \tab)
+        (and (and (>= c \space) (<= c \~))
+             (not (or (= c \:) (Char.alphanum? c))))))
+
+  (private scan-digits)
+  (hidden scan-digits)
+  (defn scan-digits [s i len]
+    (let-do [j i]
+      (while (and (< j len) (Char.num? (String.char-at s j)))
+        (set! j (Int.inc j)))
+      j))
+
+  (private date-number)
+  (hidden date-number)
+  ; the number at byte `i` of `s` if it has `lo` to `hi` digits, else -1
+  (defn date-number [s i len lo hi]
+    (let [end (scan-digits s i len)
+          n (- end i)]
+      (if (and (>= n lo) (<= n hi))
+        (Maybe.from (parse-digits &(String.byte-slice s i end)) -1)
+        -1)))
+
+  (private date-time)
+  (hidden date-time)
+  ; the `h:m:s` at byte `i` of `s` as the number hhmmss, else -1
+  (defn date-time [s i len]
+    (let-do [acc 0
+             pos i]
+      (for [field 0 3]
+        (let [n (date-number s pos len 1 2)
+              end (scan-digits s pos len)]
+          (if (or (= n -1) (and (< field 2) (/= (String.char-at s end) \:)))
+            (do (set! acc -1) (break))
+            (do (set! acc (+ (* acc 100) n)) (set! pos (Int.inc end))))))
+      acc))
+
+  (private months)
+  (hidden months)
+  (def months (String.words "jan feb mar apr may jun jul aug sep oct nov dec"))
+
+  (private date-month)
+  (hidden date-month)
+  ; the month, 1 to 12, whose name starts at byte `i` of `s`, else -1
+  (defn date-month [s i len]
+    (let [abbr (String.ascii-to-lower &(String.byte-slice s i (min len (+ i 3))))]
+      (Maybe.from (Maybe.apply (Array.index-of &months &abbr) &Int.inc) -1)))
+
+  (private parse-date)
+  (hidden parse-date)
+  ; RFC 6265 §5.1.1: tries each token as time, day, month and year, in that order
+  (defn parse-date [s]
+    (let-do [len (String.length s)
+             i 0
+             time -1
+             day -1
+             month -1
+             year -1]
+      (while (< i len)
+        (let-do [t (date-time s i len)
+                 d (date-number s i len 1 2)
+                 m (date-month s i len)]
+          (cond
+            (and (= time -1) (/= t -1)) (set! time t)
+            (and (= day -1) (/= d -1)) (set! day d)
+            (and (= month -1) (/= m -1)) (set! month m)
+            (when (= year -1) (set! year (date-number s i len 2 4))))
+          (while (and (< i len) (not (date-delimiter? (String.char-at s i))))
+            (set! i (Int.inc i)))
+          (set! i (Int.inc i))))
+      (set! year
+            (+ year (cond (< year 0) 0 (< year 70) 2000 (< year 100) 1900 0)))
+      (if (< year 1601)
+        (Maybe.Nothing)
+        (Result.to-maybe
+          (Datetime.strptime
+            &(fmt "%04d%02d%02d%06d" year month day time)
+            "%Y%m%d%H%M%S")))))
+
   (private parse-set-prop)
   (hidden parse-set-prop)
-  (defn parse-set-prop [a p]
-    (match a
-      (Result.Error err) (Result.Error err)
-      (Result.Success c)
-        (let [eq (String.index-of p \=)
-              k &(attr-name p)
-              no-value (< eq 0)
-              v (if no-value
-                @""
-                (trim &(String.byte-slice p (Int.inc eq) (String.length p))))]
-          (cond
-            (= k "secure") (Result.Success (set-secure c true))
-            (= k "httponly") (Result.Success (set-httponly c true))
-            (= k "path")
-              (if no-value
-                (Result.Error @"malformed path property in set-cookie, no value")
-                (Result.Success (set-path c v)))
-            (= k "domain")
-              (if no-value
-                (Result.Error
-                  @"malformed domain property in set-cookie, no value")
-                (Result.Success (set-domain c (Maybe.Just v))))
-            (= k "expires")
-              (if no-value
-                (Result.Error
-                  @"malformed expires property in set-cookie, no value")
-                (match (HttpDate.parse &v)
-                  (Result.Error e)
-                    (Result.Error
-                      (fmt "malformed expires date in set-cookie: %s" &e))
-                  (Result.Success dt)
-                    (Result.Success (set-expires c (Maybe.Just dt)))))
-            (= k "max-age")
-              (if no-value
-                (Result.Error
-                  @"malformed max-age property in set-cookie, no value")
-                (let [negative (String.byte-starts-with? &v "-")
-                      digits (if (or negative (String.byte-starts-with? &v "+"))
-                        (parse-digits
-                          &(String.byte-slice &v 1 (String.length &v)))
-                        (parse-digits &v))
-                      mi (if negative (Maybe.apply digits &Int.neg) digits)]
-                  (match mi
-                    (Maybe.Nothing)
-                      (Result.Error @"malformed max-age value in set-cookie")
-                    (Maybe.Just i)
-                      (Result.Success
-                        (set-expires c (Maybe.Just (max-age-expiry i)))))))
-            (= k "samesite")
-              (if no-value
-                (Result.Error
-                  @"malformed samesite property in set-cookie, no value")
-                (let [ls &(String.ascii-to-lower &v)]
-                  (case ls
-                        "lax"
-                        (Result.Success (set-samesite c (SameSite.Lax)))
-                        "strict"
-                        (Result.Success (set-samesite c (SameSite.Strict)))
-                        "none"
-                        (Result.Success (set-samesite c (SameSite.None)))
-                        (Result.Error
-                          (fmt
-                            "malformed samesite property in set-cookie, unknown value: %s"
-                            &v)))))
-            (Result.Success c)))))
+  (defn parse-set-prop [c p]
+    (let [eq (String.index-of p \=)
+          k &(attr-name p)
+          v &(if (< eq 0)
+            @""
+            (trim &(String.byte-slice p (Int.inc eq) (String.length p))))]
+      (cond
+        (= k "secure") (set-secure c true)
+        (= k "httponly") (set-httponly c true)
+        (= k "path") (set-path c (if (String.byte-starts-with? v "/") @v @"/"))
+        (= k "domain") (if (String.empty? v) c (set-domain c (Maybe.Just @v)))
+        (= k "expires")
+          (match (parse-date v)
+            (Maybe.Nothing) c
+            (Maybe.Just dt) (set-expires c (Maybe.Just dt)))
+        (= k "max-age")
+          (let [negative (String.byte-starts-with? v "-")
+                digits &(String.byte-slice v (if negative 1 0) (String.length v))]
+            (match (parse-digits digits)
+              (Maybe.Nothing) c
+              (Maybe.Just i)
+                (set-expires c (Maybe.Just (max-age-expiry (if negative 0 i))))))
+        (= k "samesite")
+          (let [ls &(String.ascii-to-lower v)]
+            (set-samesite c
+                          (case ls
+                                "strict"
+                                (SameSite.Strict)
+                                "none"
+                                (SameSite.None)
+                                (SameSite.Lax))))
+        c)))
 
   (private max-age-attr?)
   (hidden max-age-attr?)
@@ -331,18 +379,23 @@ instants, not as wall-clock readings.")
 
   (doc parse-set "parses a `Set-Cookie` form.
 
-Per RFC 6265 §4.1.2.2, a `Max-Age` attribute takes precedence over an `Expires`
-attribute, whatever order the two appear in.")
+As RFC 6265 §5.2 says, it is an error only if the form lacks a `name=value` pair
+or the name is empty. An attribute whose value cannot be read does not cost the
+cookie: `Expires`, `Max-Age` and `Domain` are ignored, `Path` and `SameSite` take
+their default (`/` and `Lax`). Of a repeated attribute the last one counts, and
+`Max-Age` takes precedence over `Expires`, whatever order the two appear in.")
   (defn parse-set [s]
-    (let [splt (split-by s &[\;])
-          attrs (Array.suffix &splt 1)
-          c (Array.reduce &parse-set-prop
-                          (parse (Array.unsafe-first &splt))
-                          &attrs)
-          max-ages (Array.copy-filter &max-age-attr? &attrs)]
-      (if (Array.empty? &max-ages)
-        c
-        (parse-set-prop c (Array.unsafe-last &max-ages))))))
+    (let [splt (split-by s &[\;])]
+      (match (parse (Array.unsafe-first &splt))
+        (Result.Error e) (Result.Error e)
+        (Result.Success c)
+          (if (String.empty? (name &c))
+            (Result.Error @"cookie malformed: empty name")
+            (let [attrs (Array.suffix &splt 1)
+                  max-ages (Array.copy-filter &max-age-attr? &attrs)
+                  cookie (Array.reduce &parse-set-prop c &attrs)]
+              ; applied again, as a Max-Age wins over an Expires after it
+              (Result.Success (Array.reduce &parse-set-prop cookie &max-ages))))))))
 
 (private ascii-lower-byte)
 (hidden ascii-lower-byte)
@@ -866,7 +919,8 @@ such a body with `TransferEncoding.dechunk`.")
   (doc parse "parses a HTTP response from a string `txt`.
 
 Returns a `(Error String)` holding the error message if it fails, otherwise
-it will return a `(Success Response)`.")
+it will return a `(Success Response)`. A `Set-Cookie` header that
+[`Cookie.parse-set`](Cookie.html#parse-set) refuses is left out.")
   (defn parse [txt]
     (let [len (String.length txt)
           first-eol (String.find-crlf txt 0 len)]
@@ -930,8 +984,7 @@ it will return a `(Success Response)`.")
                                                                    (String.length line)))]
                                       (if (= lk "set-cookie")
                                         (match (Cookie.parse-set v)
-                                          (Result.Error err)
-                                            (do (set! failed err) (break))
+                                          (Result.Error _) ()
                                           (Result.Success c)
                                             (Array.push-back! &cookies c))
                                         (Array.push-back! &fields
