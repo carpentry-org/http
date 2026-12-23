@@ -90,6 +90,43 @@ Returns -1 if not found.")
       (String.from-bytes &out))
     @v))
 
+(private strpbrk)
+(hidden strpbrk)
+(register strpbrk (Fn [(Ptr CChar) (Ptr CChar)] (Ptr CChar)) "strpbrk")
+
+(private blank-out)
+(hidden blank-out)
+; `s` with a space for each character of `chars` in it
+(defn blank-out [s chars]
+  (if (null? (strpbrk (String.cstr s) (String.cstr chars)))
+    @s
+    (let [cs (String.to-bytes chars)]
+      (String.from-bytes
+        &(Array.endo-map
+          &(fn [b] (if (Array.contains? &cs &b) 32b b))
+          (String.to-bytes s))))))
+
+(private append-unbroken)
+(hidden append-unbroken)
+; appends `s` to `sb`, with a space for each CR and LF in it
+(defn append-unbroken [sb s]
+  (if (null? (strpbrk (String.cstr s) (String.cstr "\r\n")))
+    (StringBuf.append-str sb s)
+    (StringBuf.append-str sb &(blank-out s "\r\n"))))
+
+(private append-header-lines)
+(hidden append-header-lines)
+; appends a CRLF and a header line for each value in `hdrs`
+(defn append-header-lines [sb hdrs]
+  (Map.for-each hdrs
+                &(fn [name values]
+                  (foreach [value values]
+                           (do
+                             (StringBuf.append-crlf sb)
+                             (append-unbroken sb name)
+                             (StringBuf.append-str sb ": ")
+                             (append-unbroken sb value))))))
+
 (hidden tchar?)
 (private tchar?)
 ; whether `c` is an RFC 7230 tchar, i.e. may appear in a bare token.
@@ -220,19 +257,22 @@ instants, not as wall-clock readings.")
       (Result.Success [])
       &(split-by s &[\;])))
 
-  (doc kv "makes a `name=value` pair from a cookie.")
-  (defn kv [c] (fmt "%s=%s" (name c) (value c)))
+  (doc kv "makes a `name=value` pair from a cookie. A CR, LF or `;` in the name
+or the value is written as a space.")
+  (defn kv [c]
+    (fmt "%s=%s" &(blank-out (name c) "\r\n;") &(blank-out (value c) "\r\n;")))
 
-  (doc set "makes a proper set cookie string from a cookie.")
+  (doc set "makes a proper set cookie string from a cookie. A CR, LF or `;` in
+the name, value, path or domain is written as a space.")
   (defn set [c]
-    (let-do [s (fmt "%s; Path=%s" &(kv c) (path c))]
+    (let-do [s (fmt "%s; Path=%s" &(kv c) &(blank-out (path c) "\r\n;"))]
       (match @(expires c)
         (Maybe.Nothing) ()
         (Maybe.Just xp)
           (set! s (fmt "%s; Expires=%s" &s &(HttpDate.format &xp))))
       (match @(domain c)
         (Maybe.Nothing) ()
-        (Maybe.Just d) (set! s (fmt "%s; Domain=%s" &s &d)))
+        (Maybe.Just d) (set! s (fmt "%s; Domain=%s" &s &(blank-out &d "\r\n;"))))
       (when @(secure c) (set! s (fmt "%s; Secure" &s)))
       (when @(httponly c) (set! s (fmt "%s; HttpOnly" &s)))
       (match @(samesite c)
@@ -440,17 +480,35 @@ attribute, whatever order the two appear in.")
   (doc ignore-body? "checks whether the body of the request should be ignored.")
   (defn ignore-body? [r] (= (verb r) "HEAD"))
 
+  (private escape-blanks)
+  (hidden escape-blanks)
+  ; percent-encodes each space and control character in `s`
+  (defn escape-blanks [s]
+    (let-do [sb (StringBuf.create)
+             start 0
+             len (String.length s)]
+      (for [i 0 len]
+        (let [n (Char.to-int (String.char-at s i))]
+          (when-do (or (<= n 32) (= n 127))
+            (StringBuf.append-str &sb &(String.byte-slice s start i))
+            (set! start (Int.inc i))
+            (StringBuf.append-str &sb
+                                  &(URI.escape &(String.byte-slice s i start))))))
+      (StringBuf.append-str &sb &(String.byte-slice s start len))
+      (StringBuf.into-string sb)))
+
   (private target)
   (hidden target)
   ; RFC 9112 §3.2.1: a request to an origin server carries path and query only.
   (defn target [u]
     (let [pth (Maybe.from @(URI.path u) @"")
           q (Maybe.from @(URI.query u) @"")]
-      (String.concat
-        &[@(if (String.byte-starts-with? &pth "/") "" "/")
-          pth
-          @(if (String.empty? &q) "" "?")
-          q])))
+      (escape-blanks
+        &(String.concat
+          &[@(if (String.byte-starts-with? &pth "/") "" "/")
+            pth
+            @(if (String.empty? &q) "" "?")
+            q]))))
 
   (doc str "stringifies the request as it looks on the wire.
 
@@ -462,24 +520,18 @@ to travel in a `Host` header.
 
 The other request-target forms of RFC 9112 §3.2 are not produced:
 absolute-form addresses a proxy, authority-form a `CONNECT`, and asterisk-form
-a server-wide `OPTIONS`.")
+a server-wide `OPTIONS`.
+
+A space or control character in the path or query is percent-encoded, and a CR
+or LF in the verb, the version or a header is written as a space.")
   (defn str [r]
     (let-do [sb (StringBuf.create)]
-      (StringBuf.append-str &sb (verb r))
+      (append-unbroken &sb (verb r))
       (StringBuf.append-char &sb \space)
       (StringBuf.append-str &sb &(target (uri r)))
       (StringBuf.append-char &sb \space)
-      (StringBuf.append-str &sb (version r))
-      (let [ks &(Map.keys (headers r))]
-        (for [ki 0 (Array.length ks)]
-          (let [k (Array.unsafe-nth ks ki)
-                vs &(Map.get-with-default (headers r) k &[])]
-            (for [vi 0 (Array.length vs)]
-              (do
-                (StringBuf.append-crlf &sb)
-                (StringBuf.append-str &sb k)
-                (StringBuf.append-str &sb ": ")
-                (StringBuf.append-str &sb (Array.unsafe-nth vs vi)))))))
+      (append-unbroken &sb (version r))
+      (append-header-lines &sb (headers r))
       (unless-do (empty? (cookies r))
         (StringBuf.append-crlf &sb)
         (StringBuf.append-str &sb "Cookie: ")
@@ -815,24 +867,16 @@ such a body with `TransferEncoding.dechunk`.")
    body String])
 
 (defmodule Response
-  (doc str "stringifies the response as it looks on the wire.")
+  (doc str "stringifies the response as it looks on the wire. A CR or LF in the
+version, the message or a header is written as a space.")
   (defn str [r]
     (let-do [sb (StringBuf.create)]
-      (StringBuf.append-str &sb (version r))
+      (append-unbroken &sb (version r))
       (StringBuf.append-char &sb \space)
       (StringBuf.append-int &sb @(code r))
       (StringBuf.append-char &sb \space)
-      (StringBuf.append-str &sb (message r))
-      (let [ks &(Map.keys (headers r))]
-        (for [ki 0 (Array.length ks)]
-          (let [k (Array.unsafe-nth ks ki)
-                vs &(Map.get-with-default (headers r) k &[])]
-            (for [vi 0 (Array.length vs)]
-              (do
-                (StringBuf.append-crlf &sb)
-                (StringBuf.append-str &sb k)
-                (StringBuf.append-str &sb ": ")
-                (StringBuf.append-str &sb (Array.unsafe-nth vs vi)))))))
+      (append-unbroken &sb (message r))
+      (append-header-lines &sb (headers r))
       (for [i 0 (Array.length (cookies r))]
         (do
           (StringBuf.append-crlf &sb)

@@ -497,6 +497,17 @@
     (Result.Success u) (Request.str &(Request.get u [] {} @""))
     (Result.Error e) e))
 
+; ---- head writer test helpers ----
+(defn resp-with [name value]
+  (Response.str &(Response.init 200 @"OK" @"HTTP/1.1" [] {@name [@value]} @"hi")))
+
+(defn cookie-with [name value path domain]
+  (Cookie.set-domain
+    (Cookie.set-path
+      (Cookie.set-value (Cookie.set-name (cookie-base) @name) @value)
+      @path)
+    (Maybe.Just @domain)))
+
 (deftest test
   (assert-true test
     (match (Request.parse &simple-get) (Result.Success _) true _ false)
@@ -3201,6 +3212,115 @@
         (and (= 200 @(Response.code &r)) (= "hello" (Response.body &r)))
       (Result.Error _) false)
     "a built response round-trips through parse")
+
+  ; ---- line breaks and separators in the fields of a head ----
+  (assert-equal test
+    "HTTP/1.1 200 OK\r\nX: a  B: 1\r\n\r\nhi"
+    &(resp-with "X" "a\r\nB: 1")
+    "Response.str writes a CR LF in a header value as spaces")
+  (assert-equal test
+    "HTTP/1.1 200 OK\r\nX: a B: 1\r\n\r\nhi"
+    &(resp-with "X" "a\rB: 1")
+    "Response.str writes a bare CR in a header value as a space")
+  (assert-equal test
+    "HTTP/1.1 200 OK\r\nX: é B: 1\r\n\r\nhi"
+    &(resp-with "X" "é\nB: 1")
+    "Response.str writes a bare LF in a header value as a space")
+  (assert-equal test
+    "HTTP/1.1 200 OK\r\nX  B: 1\r\n\r\nhi"
+    &(resp-with "X\r\nB" "1")
+    "Response.str writes a CR LF in a header name as spaces")
+  (assert-equal test
+    "HTTP/1.1 200 OK\r\nX: a;\tb\r\nX: c d\r\n\r\n1\r\n2"
+    &(Response.str
+      &(Response.init 200
+                      @"OK"
+                      @"HTTP/1.1"
+                      []
+                      {@"X" [@"a;\tb" @"c\nd"]}
+                      @"1\r\n2"))
+    "Response.str writes a LF in every value as a space and leaves ; tab and body alone")
+  (assert-equal test
+    "HTTP/1.1  A: 1 200 OK  B: 1\r\n\r\nhi"
+    &(Response.str
+      &(Response.init 200 @"OK\r\nB: 1" @"HTTP/1.1\r\nA: 1" [] {} @"hi"))
+    "Response.str writes a CR LF in the version or the message as spaces")
+  (assert-equal test
+    "HTTP/1.1 200 OK\r\nSet-Cookie: a=b  C: 1  Secure; Path=/; Domain=d; SameSite=Lax\r\n\r\nhi"
+    &(Response.str
+      &(Response.init 200
+                      @"OK"
+                      @"HTTP/1.1"
+                      [(cookie-with "a" "b\r\nC: 1; Secure" "/" "d")]
+                      {}
+                      @"hi"))
+    "Response.str keeps a cookie to one line and its own attributes")
+  (assert-true test
+    (let [s (Response.str
+            &(Response.redirect Status.found @"/a\r\nSet-Cookie: admin=1" {}))]
+      (and (= 4 (String.count-char &s \newline))
+           (>
+             (String.index-of-string &s
+                                     "\r\nLocation: /a  Set-Cookie: admin=1\r\n")
+             -1)))
+    "a CR LF in the location of a redirect adds no header")
+  (assert-equal test
+    "a  b=c  d; Path=/e  f; Domain=g  h; SameSite=Lax"
+    &(Cookie.set &(cookie-with "a\r\nb" "c\r\nd" "/e\r\nf" "g\r\nh"))
+    "Cookie.set writes a CR LF in any field as spaces")
+  (assert-equal test
+    "a b=c d; Path=/e f; Domain=g h; SameSite=Lax"
+    &(Cookie.set &(cookie-with "a;b" "c;d" "/e;f" "g;h"))
+    "Cookie.set writes a ; in any field as a space")
+  (assert-equal test
+    "a  b c=d  e f"
+    &(Cookie.kv &(cookie-with "a\r\nb;c" "d\r\ne;f" "/" ""))
+    "Cookie.kv writes a CR LF or a ; as spaces")
+  (assert-equal test
+    "POST  A: 1 / HTTP/1.1  B: 1\r\n\r\nhi"
+    &(Request.str
+      &(Request.init @"POST\r\nA: 1" @"HTTP/1.1\r\nB: 1" (URI.zero) [] {} @"hi"))
+    "Request.str writes a CR LF in the verb or the version as spaces")
+  (assert-equal test
+    "GET / HTTP/1.1\r\nX  A: b  C: 1\r\nCookie: d=e  F: 1\r\n\r\n"
+    &(Request.str
+      &(Request.get (URI.zero)
+                    [(cookie-with "d" "e\r\nF: 1" "/" "")]
+                    {@"X\r\nA" [@"b\r\nC: 1"]}
+                    @""))
+    "Request.str writes a CR LF in a header or a cookie as spaces")
+  (assert-equal test
+    "GET / HTTP/1.1\r\nCookie: a=b=c,d;e=f G: 1\r\n\r\n1\r\n2"
+    &(Request.str
+      &(Request.get (URI.zero)
+                    [(cookie-with "a" "b=c,d" "/" "")
+                     (cookie-with "e" "f\nG: 1" "/" "")]
+                    {}
+                    @"1\r\n2"))
+    "Request.str writes a LF in every cookie as a space and leaves = , and body alone")
+  (assert-equal test
+    "GET /a%20b%0D%0AX:%201 HTTP/1.1\r\n\r\n"
+    &(request-line "http://h.example/a b\r\nX: 1")
+    "request-target percent-encodes a space and a CR LF in the path")
+  (assert-equal test
+    "GET /?q=a%20b%0D%0AX:%091 HTTP/1.1\r\n\r\n"
+    &(request-line "http://h.example/?q=a b\r\nX:\t1")
+    "request-target percent-encodes a space, a CR LF and a tab in the query")
+  (assert-equal test
+    &(String.concat
+      &[@"GET /%01%1F!%25~%7F" (continuation 1) @" HTTP/1.1\r\n\r\n"])
+    &(request-line
+      &(String.append "http://h.example/"
+                      &(String.from-bytes &[1b
+                                            31b
+                                            33b
+                                            37b
+                                            50b
+                                            53b
+                                            126b
+                                            127b
+                                            128b])))
+    "request-target leaves a % and every byte that is not blank alone")
 
   ; ---- cookie expiry ----
   (assert-equal test
