@@ -44,7 +44,7 @@
   (match (Response.parse s) (Result.Success r) @(Response.code &r) _ -1))
 
 (defn resp-body [s]
-  (match (Response.parse s) (Result.Success r) @(Response.body &r) _ @""))
+  (match (Response.parse s) (Result.Success r) (Response.body-string &r) _ @""))
 
 ; ---- multipart/form-data + MediaType test helpers ----
 (defn mp-parts [body boundary]
@@ -463,7 +463,7 @@
       (fmt "%s | %s | %s"
            &(String.join ", " &(Array.copy-map &Cookie.kv (Response.cookies &r)))
            &(Maybe.from (Response.header &r "content-type") @"<none>")
-           (Response.body &r))
+           &(Response.body-string &r))
     (Result.Error e) e))
 
 (defn parse-error [s] (match (Request.parse s) (Result.Error e) e _ @"ok"))
@@ -507,9 +507,59 @@
     (Result.Success u) (Request.str &(Request.get u [] {} @""))
     (Result.Error e) e))
 
+; ---- response body test helpers ----
+(defn every-byte []
+  (let-do [bytes []]
+    (for [i 0 256] (Array.push-back! &bytes (Byte.from-int i)))
+    bytes))
+
+(defn byte-bodies []
+  [(the (Array Byte) [])
+   [0b]
+   [0b 0b 0b]
+   [0b 97b 98b]
+   [97b 98b 0b]
+   [13b 10b 13b 10b 0b 13b 10b 13b 10b 97b]
+   (every-byte)])
+
+; the indices of the `byte-bodies` for which `holds?` is false
+(defn wrong-bodies [holds?]
+  (let-do [bodies (byte-bodies)
+           wrong (the (Array Int) [])]
+    (for [i 0 (Array.length &bodies)]
+      (unless (~holds? (Array.unsafe-nth &bodies i)) (Array.push-back! &wrong i)))
+    wrong))
+
+(defn wire [head body] (Array.concat &[(String.to-bytes head) @body]))
+
+(defn carries? [r code body]
+  (and (= @(Response.code r) code)
+       (= (Response.body r) body)
+       (= &(Response.header r "Content-Length")
+          &(Maybe.Just (Int.str (Array.length body))))))
+
+(defn parse-bytes-error [data]
+  (match (Response.parse-bytes data) (Result.Error e) e _ @"ok"))
+
+; the positions at which a NUL inserted into the lines `head` is not refused
+(defn missed-nuls [head]
+  (let-do [missed (the (Array Int) [])
+           len (String.length head)]
+    (for [i 0 (Int.inc len)]
+      (let [data (Array.concat
+              &[(String.to-bytes &(String.byte-slice head 0 i))
+                [0b]
+                (String.to-bytes &(String.byte-slice head i len))
+                (String.to-bytes "\r\nbody")])]
+        (when (/= &(parse-bytes-error &data)
+                  "Malformed response: NUL byte in the head")
+          (Array.push-back! &missed i))))
+    missed))
+
 ; ---- head writer test helpers ----
 (defn resp-with [name value]
-  (Response.str &(Response.init 200 @"OK" @"HTTP/1.1" [] {@name [@value]} @"hi")))
+  (Response.str
+    &(Response.init 200 @"OK" @"HTTP/1.1" [] {@name [@value]} [104b 105b])))
 
 (defn cookie-with [name value path domain]
   (Cookie.set-domain
@@ -908,16 +958,16 @@
     "a tab before the status code is malformed")
 
   (assert-true test
-    (Response.ok? &(Response.init 200 @"OK" @"HTTP/1.1" [] {} @""))
+    (Response.ok? &(Response.init 200 @"OK" @"HTTP/1.1" [] {} []))
     "ok? true for 200")
 
   (assert-true test
     (Response.client-error?
-      &(Response.init 404 @"Not Found" @"HTTP/1.1" [] {} @""))
+      &(Response.init 404 @"Not Found" @"HTTP/1.1" [] {} []))
     "client-error? true for 404")
 
   (assert-true test
-    (Response.server-error? &(Response.init 500 @"ISE" @"HTTP/1.1" [] {} @""))
+    (Response.server-error? &(Response.init 500 @"ISE" @"HTTP/1.1" [] {} []))
     "server-error? true for 500")
 
   (assert-equal test
@@ -2961,7 +3011,7 @@
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n")
       (Result.Success r)
         (if (Response.chunked? &r)
-          (dechunk-ok (Response.body &r))
+          (dechunk-ok &(Response.body-string &r))
           @"not-chunked")
       _ @"parse-failed")
     "Wikipedia"
@@ -3170,7 +3220,7 @@
     "Response.no-content sets the 204 reason phrase")
   (assert-equal test
     0
-    (String.length (Response.body &(Response.no-content {})))
+    (Array.length (Response.body &(Response.no-content {})))
     "Response.no-content has an empty body")
   (assert-equal test
     false
@@ -3251,9 +3301,81 @@
   (assert-true test
     (match (Response.parse &(Response.str &(Response.ok {} @"hello")))
       (Result.Success r)
-        (and (= 200 @(Response.code &r)) (= "hello" (Response.body &r)))
+        (and (= 200 @(Response.code &r)) (= "hello" &(Response.body-string &r)))
       (Result.Error _) false)
     "a built response round-trips through parse")
+
+  ; ---- response bodies as bytes ----
+  (assert-equal test
+    &[]
+    &(wrong-bodies
+      &(fn [b]
+        (=
+          &(Response.to-bytes
+            &(Response.init 200 @"OK" @"HTTP/1.1" [] {@"A" [@"b"]} @b))
+          &(wire "HTTP/1.1 200 OK\r\nA: b\r\n\r\n" b))))
+    "to-bytes writes the head and every byte of the body")
+  (assert-equal test
+    &[]
+    &(wrong-bodies
+      &(fn [b]
+        (and
+          (carries? &(Response.respond 418 {} @b) 418 b)
+          (carries? &(Response.ok {} @b) 200 b)
+          (carries? &(Response.created {} @b) 201 b)
+          (carries? &(Response.not-found {} @b) 404 b)
+          (carries? &(Response.bad-request {} @b) 400 b)
+          (carries? &(Response.unauthorized @"Basic" {} @b) 401 b))))
+    "the builders keep every byte and count them in Content-Length")
+  (assert-true test
+    (carries? &(Response.ok {} @"héllo") 200 &[104b 195b 169b 108b 108b 111b])
+    "a String body becomes its bytes")
+  (assert-equal test
+    &[]
+    &(wrong-bodies
+      &(fn [b]
+        (match (Response.parse-bytes
+            &(wire
+              "HTTP/1.1 201 Made it\r\nX: 1\r\nSet-Cookie: a=b\r\nX: 2\r\n\r\n"
+              b))
+          (Result.Success r)
+            (and (= (Response.body &r) b)
+                 (= 201 @(Response.code &r))
+                 (= "HTTP/1.1" (Response.version &r))
+                 (= "Made it" (Response.message &r))
+                 (= &{@"X" [@"1" @"2"]} (Response.headers &r))
+                 (= 1 (Array.length (Response.cookies &r))))
+          _ false)))
+    "parse-bytes reads the head and every byte of the body")
+  (assert-equal test
+    &[]
+    &(wrong-bodies
+      &(fn [b]
+        (let [data (Response.to-bytes
+                &(Response.with-cookie (Response.not-found {@"A" [@"b"]} @b)
+                                       (cookie-with "c" "d" "/" "e")))]
+          (match (Response.parse-bytes &data)
+            (Result.Success r) (= &(Response.to-bytes &r) &data)
+            _ false))))
+    "parse-bytes gives back the response that to-bytes wrote")
+  (assert-equal test
+    &[]
+    &(missed-nuls "HTTP/1.1 200 OK\r\nA: b\r\nSet-Cookie: c=d\r\n")
+    "parse-bytes refuses a NUL anywhere in the head")
+  (assert-equal test
+    &[97b 0b 98b]
+    &(match (Response.parse-bytes &(wire "HTTP/1.1 200 OK\r\n" &[97b 0b 98b]))
+      (Result.Success r) @(Response.body &r)
+      _ [])
+    "parse-bytes takes what follows the last line as the body, as parse does")
+  (assert-equal test
+    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na"
+    &(Response.str &(Response.ok {} [97b 0b 98b]))
+    "Response.str ends at the first NUL of the body")
+  (assert-equal test
+    "a"
+    &(Response.body-string &(Response.ok {} [97b 0b 98b]))
+    "body-string ends at the first NUL")
 
   ; ---- line breaks and separators in the fields of a head ----
   (assert-equal test
@@ -3280,12 +3402,12 @@
                       @"HTTP/1.1"
                       []
                       {@"X" [@"a;\tb" @"c\nd"]}
-                      @"1\r\n2"))
+                      (String.to-bytes "1\r\n2")))
     "Response.str writes a LF in every value as a space and leaves ; tab and body alone")
   (assert-equal test
     "HTTP/1.1  A: 1 200 OK  B: 1\r\n\r\nhi"
     &(Response.str
-      &(Response.init 200 @"OK\r\nB: 1" @"HTTP/1.1\r\nA: 1" [] {} @"hi"))
+      &(Response.init 200 @"OK\r\nB: 1" @"HTTP/1.1\r\nA: 1" [] {} [104b 105b]))
     "Response.str writes a CR LF in the version or the message as spaces")
   (assert-equal test
     "HTTP/1.1 200 OK\r\nSet-Cookie: a=b  C: 1  Secure; Path=/; Domain=d; SameSite=Lax\r\n\r\nhi"
@@ -3295,7 +3417,7 @@
                       @"HTTP/1.1"
                       [(cookie-with "a" "b\r\nC: 1; Secure" "/" "d")]
                       {}
-                      @"hi"))
+                      [104b 105b]))
     "Response.str keeps a cookie to one line and its own attributes")
   (assert-true test
     (let [s (Response.str

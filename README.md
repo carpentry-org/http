@@ -24,8 +24,23 @@ An HTTP request/response parser and serializer for Carp.
 ```clojure
 (match (Response.parse "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
   (Result.Success resp)
-    (println* (Response.code &resp) " " (Response.body &resp))
+    (println* (Response.code &resp) " " &(Response.body-string &resp))
   (Result.Error e) (IO.errorln &e))
+```
+
+The body of a `Response` is an `(Array Byte)`, so it can be an image or an
+archive. `Response.body-string` returns it as text, up to its first NUL byte.
+`Response.parse-bytes` reads a response from bytes, and `Response.to-bytes`
+writes one.
+
+### Building responses
+
+The builders take the body as a `String` or an `(Array Byte)`:
+
+```clojure
+(let [page (Response.ok {} @"hello")
+      image (Response.with-content-type (Response.ok {} png) @"image/png")]
+  (Response.to-bytes &image))
 ```
 
 ### Building requests
@@ -53,10 +68,10 @@ chunk framing. Detect it with `chunked?` and decode it with
 (match (Response.parse resp)
   (Result.Success r)
     (if (Response.chunked? &r)
-      (match (TransferEncoding.dechunk (Response.body &r))
+      (match (TransferEncoding.dechunk &(Response.body-string &r))
         (Result.Success body) (println* &body)
         (Result.Error e) (IO.errorln &e))
-      (println* (Response.body &r)))
+      (println* &(Response.body-string &r)))
   (Result.Error e) (IO.errorln &e))
 ```
 
