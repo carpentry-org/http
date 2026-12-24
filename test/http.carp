@@ -887,6 +887,42 @@
       "GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1;b=2\r\nX: y\r\ncookie: c=3\r\nCookie: d=4\r\n\r\n")
     "cookies from several Cookie fields keep their order")
 
+  (assert-equal test
+    "a,b"
+    &(cookie-names "GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1; foo; b=2\r\n\r\n")
+    "a bare word between two cookies is left out")
+
+  (assert-equal test
+    ""
+    &(cookie-names "GET / HTTP/1.1\r\nHost: x\r\nCookie: foo\r\n\r\n")
+    "a bare word alone leaves a request without cookies")
+
+  (assert-equal test
+    "a,b"
+    &(cookie-names "GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1; b=2;\r\n\r\n")
+    "a trailing semicolon adds no cookie")
+
+  (assert-equal test
+    "a,b"
+    &(cookie-names "GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1;; b=2\r\n\r\n")
+    "a doubled semicolon adds no cookie")
+
+  (assert-equal test
+    ""
+    &(cookie-names "GET / HTTP/1.1\r\nHost: x\r\nCookie: \r\n\r\n")
+    "an empty Cookie field leaves a request without cookies")
+
+  (assert-equal test
+    "a,b"
+    &(cookie-names
+      "GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1; foo\r\nCookie: b=2\r\n\r\n")
+    "a Cookie field after one with a bare word is read")
+
+  (assert-equal test
+    "a,,b"
+    &(cookie-names "GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1; =v; b=2\r\n\r\n")
+    "a cookie with an empty name is kept")
+
   ; a repeat after 13 names is where a 16-slot open-addressing map grows
   (let [names [@"X-0"
                @"X-1"
