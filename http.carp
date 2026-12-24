@@ -244,18 +244,18 @@ instants, not as wall-clock readings.")
                 false
                 (zero))))))
 
-  (doc parse-many "parses multiple cookies.")
+  (doc parse-many "parses multiple cookies, separated by `;`. A part without an
+`=` is left out.")
   (defn parse-many [s]
-    (Array.reduce
-      &(fn [a s]
-        (match a
-          (Result.Error err) (Result.Error err)
-          (Result.Success arr)
-            (match (parse s)
-              (Result.Error err) (Result.Error err)
-              (Result.Success c) (Result.Success (Array.push-back arr c)))))
-      (Result.Success [])
-      &(split-by s &[\;])))
+    (the (Result (Array Cookie) String)
+         (Result.Success
+           (Array.reduce
+             &(fn [a s]
+               (match (parse s)
+                 (Result.Error _) a
+                 (Result.Success c) (Array.push-back a c)))
+             []
+             &(split-by s &[\;])))))
 
   (doc kv "makes a `name=value` pair from a cookie. A CR, LF or `;` in the name
 or the value is written as a space.")
@@ -871,13 +871,10 @@ from an HTTP/1.1 request.")
                                                                    (Int.inc colon)
                                                                    (String.length line)))]
                                       (if (= lk "cookie")
-                                        (match (Cookie.parse-many v)
-                                          (Result.Error err)
-                                            (do (set! failed err) (break))
-                                          (Result.Success arr)
-                                            (foreach [c &arr]
-                                                     (Array.push-back! &cookies
-                                                                       @c)))
+                                        (let [cs (Result.from-success (Cookie.parse-many v)
+                                                                      [])]
+                                          (foreach [c &cs]
+                                                   (Array.push-back! &cookies @c)))
                                         (Array.push-back! &fields
                                                           (Pair.init @k @v)))
                                       (set! pos (+ eol 2))))))))
