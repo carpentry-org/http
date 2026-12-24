@@ -5,7 +5,7 @@ An HTTP request/response parser and serializer for Carp.
 ## Installation
 
 ```clojure
-(load "git@github.com:carpentry-org/http@0.7.3")
+(load "git@github.com:carpentry-org/http@0.7.4")
 ```
 
 ## Usage
