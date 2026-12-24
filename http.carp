@@ -915,10 +915,6 @@ such a body with `TransferEncoding.dechunk`.")
 (definterface body-bytes (λ [(Ref a q)] (Array Byte)))
 (implements body-bytes String.to-bytes)
 
-(hidden copy-bytes)
-(defn copy-bytes [b] (the (Array Byte) @b))
-(implements body-bytes copy-bytes)
-
 (doc Response "is a response data type. It holds the `code` of the request, the
 `version`, the `message`, the `cookies`, the `headers`, and the `body`, which is
 an `(Array Byte)`. [`body-string`](#body-string) returns the body as text.")
@@ -931,6 +927,11 @@ an `(Array Byte)`. [`body-string`](#body-string) returns the body as text.")
    body (Array Byte)])
 
 (defmodule Response
+  (private copy-body-bytes)
+  (hidden copy-body-bytes)
+  (defn copy-body-bytes [b] (the (Array Byte) @b))
+  (implements body-bytes Response.copy-body-bytes)
+
   (private wire-buf)
   (hidden wire-buf)
   (defn wire-buf [r]
